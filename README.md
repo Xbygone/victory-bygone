@@ -19,12 +19,16 @@ An open-source **Xbox Series X|S (Scarlett) GDK & Direct3D 12 compatibility and 
   - **Pass 2 (Background):** Recycles host card buffers, preludes, command lists, and descriptor tables after the title has already resumed recording the next frame.
 - Gated `Host::card_sent` diagnostic fence signals (`VICTORY_CARD_CLOCK=0` by default when `INFO` logging is off), eliminating a redundant `ID3D12CommandQueue::Signal` + mutex + condvar wakeup on every submission in release builds.
 
-### 3. Standalone AMD RDNA4 Full-RTX Magenta / NaN Probe Sanitizer
-- Added an ultra-lightweight (`< 0.05 ms`) compute sanitizer pass (`crates/victory-gpu/src/ambient.rs`, `SANITIZE`) that runs automatically after `CS_ScreenProbes_TemporalResolve` when `VICTORY_RDNA4_FIX=1` is active — **even under full real ray tracing (`VICTORY_BVH_BUILDER=1`, `VICTORY_AMBIENT=0`)**.
-- Leaves 100% of real RTGI lighting untouched while filtering corrupted RDNA4 magenta/purple and `NaN`/`Inf` screen-probe texels using valid neighbor averages.
+### 3. AMD RDNA4 Violet/Blue & NaN Screen-Probe Sanitizer
+- Filters both `NaN`/`Inf` and electric blue-violet `CS_ScreenProbes_TemporalResolve` garbage (`was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02`, ported from community PR #29 by **Ahyildiz**) across `raise`, `clear_air`, and standalone `SANITIZE` passes in `crates/victory-gpu/src/ambient.rs`.
+- Eliminates blue/purple sky blocks and glowing eye/mouth reflections without muting real sky or sunsets.
 
-### 4. 16 GB VRAM Dedicated Card-Buffer Scaling (Fixes 16 GB PC WDDM `0x8007000E` OOM)
-- Updated `default_card_limits_mb` (`crates/victory-gpu/src/shadow.rs`) for 16 GB VRAM adapters (`12–20 GiB` local budget) from `2048 MiB` → **`5120 MiB`**, keeping large Series X buffer pools in dedicated VRAM instead of overflowing into Windows' 7.36 GiB WDDM shared system-RAM ceiling on 16 GB PCs.
+### 4. 16 GB VRAM / 16 GB RAM Stability & Community Renderer Fixes (`v10`)
+- **Dedicated Card-Buffer Scaling (`shadow.rs`):** Tuned 16 GB VRAM adapters (`12–20 GiB` local budget) to `(4, 3072)` MiB (~6 GiB with before-twins), avoiding Windows' 7.36 GiB WDDM shared-RAM `0x8007000E` ceiling on 16 GB PCs.
+- **6-Core CPU Helper Thread Priority (PR #22 by Indy2l):** Raises helper/worker threads (`victory-views`, `victory-aside`, `victory-land`, `shadow`) to `ABOVE_NORMAL` so 6-core CPUs don't starve the GPU submission thread.
+- **BC7 Rotation Mode Fix (PR #23 by fxceless / CuteBooty):** Restricts BC7 channel rotation to modes 4 and 5 only in `crates/victory-formats/src/bcpack.rs`, fixing corrupted BC7 textures.
+- **Raw Buffer View Clamping (PR #24 by lichenlang89 / CuteBooty):** Clamps out-of-bounds raw buffer SRVs/UAVs to the host shadow buffer extent in `crates/victory-gpu/src/descriptor/host.rs`.
+- **Dynamic Descriptor Slot Heap Identity (PR #28 by wike1701 / fxceless):** Tags every `HostHeap` with a monotonic `NEXT_ID` so stale command lists resetting after heap replacement cannot free live dynamic descriptor slots belonging to another list.
 
 ### 5. Parallel PSO Library Loader & RDNA4 Stability
 - Parallelized pipeline library loading (`VICTORY_LIBRARY_LOCK=store`, `VICTORY_PIPELINE_LOWEST=0`, `VICTORY_PIPELINE_WAIT_MS=50`), cutting cold-scene pipeline stall times by **32×** (`6,902 ms → 215 ms`).
@@ -95,5 +99,5 @@ set VICTORY_PORT_JOURNAL=1
 
 ## Credits & License
 
-- Built on upstream **VIctory** and community renderer/RDNA4 research by **fxceless**, **beloooo**, **Geckomacabre**, and contributors.
+- Built on upstream **VIctory** and community renderer/RDNA4 research by **fxceless**, **beloooo**, **Geckomacabre**, **Ahyildiz**, **Indy2l**, **CuteBooty**, **lichenlang89**, **wike1701**, and contributors.
 - Licensed under **GNU General Public License v3.0 or later** — see [LICENSE](LICENSE).

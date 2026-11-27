@@ -253,8 +253,11 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
     float3 c = scattered[at];
     c = any(isnan(c)) || any(isinf(c)) ? 0.0 : max(c, 0.0);
+    if (c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02) c = 0.0;
+    if (c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02) c = 0.0;
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / max(has, 1e-6));
+    else scattered[at] = c;
 }
 #endif
 
@@ -332,8 +335,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
-    // Filter magenta garbage probes left by uninitialized/corrupted memory on AMD RDNA4.
+    // Filter magenta/violet garbage probes left by uninitialized/corrupted memory (Belobug + Ahyildiz PR #29).
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -359,8 +363,9 @@ uint pack_s(float3 c) {
 }
 bool bad_probe(float3 c) {
     if (any(isnan(c)) || any(isinf(c)) || any(c < 0.0)) return true;
-    // AMD RDNA4 uninitialized/corrupted screen-probe blocks appear bright magenta/purple.
-    if (c.g < 0.45 * min(c.r, c.b) && max(c.r, c.b) > 0.02) return true;
+    // AMD RDNA4 / uninitialized screen-probe blocks appear bright magenta or electric blue-violet.
+    if (c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02) return true;
+    if (c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02) return true;
     return false;
 }
 [RootSignature(RS)]
