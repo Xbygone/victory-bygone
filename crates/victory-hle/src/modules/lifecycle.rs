@@ -110,7 +110,7 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (style, x, y, width, height) = fit_or_borderless(parent, style, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -136,7 +136,7 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (style, x, y, width, height) = fit_or_borderless(parent, style, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -145,6 +145,38 @@ pub extern "system" fn CreateWindowExA(
     };
     hook(hwnd);
     hwnd
+}
+
+/// Applies `VICTORY_BORDERLESS=1` on the creating UI thread (zero cross-thread
+/// SendMessage deadlock) so the title window spans `(0, 0, SM_CXSCREEN, SM_CYSCREEN)`
+/// as a `WS_POPUP` window for DXGI Independent Flip and FSR 3 Frame Generation.
+fn fit_or_borderless(
+    parent: HWND,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> (u32, i32, i32, i32, i32) {
+    if parent.is_null()
+        && width > 0
+        && height > 0
+        && std::env::var_os("VICTORY_BORDERLESS").is_some_and(|v| v == "1")
+    {
+        // SAFETY: queries primary monitor dimensions on the UI thread.
+        let (sw, sh) = unsafe {
+            (
+                wm::GetSystemMetrics(wm::SM_CXSCREEN),
+                wm::GetSystemMetrics(wm::SM_CYSCREEN),
+            )
+        };
+        if sw > 0 && sh > 0 {
+            let clean = (style & !(wm::WS_CAPTION | wm::WS_THICKFRAME | wm::WS_MINIMIZEBOX | wm::WS_MAXIMIZEBOX | wm::WS_SYSMENU | wm::WS_BORDER | wm::WS_DLGFRAME)) | wm::WS_POPUP;
+            return (clean, 0, 0, sw, sh);
+        }
+    }
+    let (x, y, width, height) = fit(parent, x, y, width, height);
+    (style, x, y, width, height)
 }
 
 /// A console title sizes its window to its render target (
