@@ -516,6 +516,10 @@ pub(crate) fn swap_chain(
         refused: None,
     });
     SWAP_CHAIN.store(true, Release);
+    eprintln!(
+        "fsr3-fg        FidelityFX frame interpolation swap chain active ({}x{})",
+        desc.Width, desc.Height
+    );
     tracing::info!(
         width = desc.Width,
         height = desc.Height,
@@ -687,6 +691,18 @@ pub(crate) fn before_present(
         let code = unsafe { (ffx.dispatch)(&mut **context, (&raw mut prepare).cast()) };
         if code == OK {
             prepared = true;
+            static FIRST_LIVE: std::sync::Once = std::sync::Once::new();
+            FIRST_LIVE.call_once(|| {
+                eprintln!(
+                    "fsr3-fg        2x Frame Generation LIVE (render={}x{}, output={}x{}, back_buffer={}x{})",
+                    inputs.render_size[0],
+                    inputs.render_size[1],
+                    inputs.output_size[0],
+                    inputs.output_size[1],
+                    size[0],
+                    size[1]
+                );
+            });
             once!(
                 info,
                 render = ?inputs.render_size,

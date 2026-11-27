@@ -82,6 +82,14 @@ pub fn run(
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
+        if std::env::var("VICTORY_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "1")
+            && let Some(dir) = cfg.fidelityfx_dir.as_deref()
+        {
+            match victory_hle::modules::fidelityfx::use_host_dir(dir) {
+                Ok(()) => println!("fidelityfx     PC FSR 4.1.2 + FSR 3 Frame Gen hook active ({})", dir.display()),
+                Err(err) => eprintln!("fidelityfx     warning: PC upscaler not loaded ({err}); FSR 3 Frame Gen stays off"),
+            }
+        }
         victory_loader::load(&prepared, &images)?
     };
     // The program is mapped from the copy `load` wrote: the file's bytes
