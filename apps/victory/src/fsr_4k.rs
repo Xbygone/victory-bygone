@@ -144,8 +144,16 @@ pub(super) fn prepare_fsr(
         mode[..4].copy_from_slice(&ow.to_le_bytes());
         mode[4..8].copy_from_slice(&oh.to_le_bytes());
 
-        // Keep the stock 64 MiB scanout reservation at 0x0247_ad4a intact so
-        // Series X never fails with E_INVALIDARG (0x80070057) at 1920x1080.
+        // Series X's scanout pool assertion at +0x247af2d expects the exact
+        // 34 MiB (0x0220_0000) reservation for 1920x1080 scanout buffers.
+        let reservation = field::<5>(image, 0x0247_ad4a)?;
+        ensure!(
+            *reservation == [0xb9, 0, 0, 0, 4],
+            "Unexpected Series X scanout reservation"
+        );
+        const POOL_1080P: u32 = 0x0220_0000;
+        reservation[1..].copy_from_slice(&POOL_1080P.to_le_bytes());
+
         const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
         let viewport = field::<8>(image, UI_VIEWPORT_LOAD)?;
         ensure!(
