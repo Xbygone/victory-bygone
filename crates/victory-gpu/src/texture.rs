@@ -1362,10 +1362,11 @@ impl Staging {
         static LOCKLESS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
             std::env::var_os("VICTORY_REFRESH_LOCKLESS").is_some_and(|v| v == "1")
         });
-        if *LOCKLESS {
+        if *LOCKLESS && !self.on_demand {
             let epoch = crate::watch::changes();
-            if epoch.is_multiple_of(2)
-                && with_read(size, |bytes| {
+            if epoch.is_multiple_of(2) {
+                let mut changed = false;
+                let ok = with_read(size, |bytes| {
                     if !crate::host::read_into(self.memory, bytes)
                         || epoch != crate::watch::changes()
                     {
@@ -1373,18 +1374,16 @@ impl Staging {
                     }
                     let hash = digest(bytes);
                     if last.hash != Some(hash) {
-                        // Streamed mip selection still needs the mapping guard.
-                        if self.on_demand {
-                            return false;
-                        }
                         last.hash = Some(hash);
                         found_blind(last);
-                        self.detile(bytes);
+                        self.detile_cached(bytes, Some(hash));
+                        changed = true;
                     }
                     true
-                })
-            {
-                return size;
+                });
+                if ok {
+                    return if changed { size } else { 0 };
+                }
             }
         }
         let _mapped = if no_wait() && !exact {
@@ -1542,6 +1541,13 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        self.detile_cached(tiled, None);
+    }
+
+    /// Detiles `tiled` into the staging buffer, consulting the persistent
+    /// PC-linear texture cache (`crate::tex_cache`) when enabled so repeated
+    /// reloads/evictions skip CPU swizzle math completely.
+    fn detile_cached(&self, tiled: &[u8], precomputed_digest: Option<Digest>) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -1557,6 +1563,32 @@ impl Staging {
         } else {
             u32::MAX
         };
+        let cache_key = if crate::tex_cache::on() && self.bytes >= (64 << 10) {
+            let d = precomputed_digest.unwrap_or_else(|| digest(tiled));
+            let desc = &self.layout.desc;
+            let fmt = self.footprints.first().map_or(0, |f| f.Footprint.Format.0 as u32);
+            Some(crate::tex_cache::key(
+                [d.0 as u64, (d.0 >> 64) as u64],
+                fmt,
+                desc.width,
+                desc.height,
+                desc.depth,
+                desc.mips,
+                desc.swizzle.0,
+                self.first,
+                held,
+                self.bytes as usize,
+            ))
+        } else {
+            None
+        };
+        if let Some(k) = cache_key {
+            // SAFETY: `self.data` is our mapped linear staging buffer of `self.bytes` bytes.
+            let whole = unsafe { std::slice::from_raw_parts_mut(self.data, self.bytes as usize) };
+            if crate::tex_cache::try_load(k, whole) {
+                return;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -1590,6 +1622,11 @@ impl Staging {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return;
             }
+        }
+        if let Some(k) = cache_key {
+            // SAFETY: `self.data` now holds the freshly detiled PC-linear bytes.
+            let whole = unsafe { std::slice::from_raw_parts(self.data, self.bytes as usize) };
+            crate::tex_cache::store_async(k, whole);
         }
     }
 }

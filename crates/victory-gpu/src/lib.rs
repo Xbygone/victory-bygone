@@ -104,6 +104,8 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod tex_cache;
+#[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]

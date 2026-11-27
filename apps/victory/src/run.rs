@@ -68,18 +68,19 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    let image = if let Some(preset) = fsr {
-        anyhow::ensure!(matches!(console, Console::SeriesX), "FSR 4K requires Series X mode (--console series-x)");
-        fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
+    let image = if let Some((preset, output)) = fsr {
+        anyhow::ensure!(matches!(console, Console::SeriesX), "FSR requires Series X mode (--console series-x)");
+        fsr_4k::prepare_fsr(&mut prepared, preset, output)?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
-            "FSR 4K requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+            "FSR requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
         )?;
         victory_hle::modules::fidelityfx::use_host_dir(dir)
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("loading FSR 4.1.2 from {}", dir.display()))?;
+        let [ow, oh] = output.dims();
         // SAFETY: No title code has run or queried DXGI yet.
-        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
-        let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
+        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", format!("{ow}x{oh}")) };
+        let cache = cfg.cache_subdir(&format!("images/fsr-{}-{}-sdr", preset.name(), output.tag()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
         if std::env::var("VICTORY_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "1")

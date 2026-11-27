@@ -1,10 +1,33 @@
 //! Series X SDR 4K profiles for the title's PC FidelityFX dispatch.
 use anyhow::{Context, Result, ensure};
+use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
 use victory_loader::PreparedImage;
 
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: [u8; 16] = [0, 15, 0, 0, 112, 8, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FsrOutput {
+    P1080,
+    P4k,
+}
+
+impl FsrOutput {
+    pub(super) fn dims(self) -> [u32; 2] {
+        match self {
+            Self::P1080 => [1920, 1080],
+            Self::P4k => [3840, 2160],
+        }
+    }
+
+    pub(super) fn tag(self) -> &'static str {
+        match self {
+            Self::P1080 => "1080p",
+            Self::P4k => "4k",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FsrPreset {
@@ -14,14 +37,24 @@ pub(super) enum FsrPreset {
 }
 
 impl FsrPreset {
-    pub(super) fn requested() -> Result<Option<Self>> {
-        match std::env::var("VICTORY_FSR_4K") {
+    pub(super) fn requested() -> Result<Option<(Self, FsrOutput)>> {
+        if let Some(p) = Self::from_env("VICTORY_FSR_1080P")? {
+            return Ok(Some((p, FsrOutput::P1080)));
+        }
+        if let Some(p) = Self::from_env("VICTORY_FSR_4K")? {
+            return Ok(Some((p, FsrOutput::P4k)));
+        }
+        Ok(None)
+    }
+
+    fn from_env(var: &str) -> Result<Option<Self>> {
+        match std::env::var(var) {
             Err(std::env::VarError::NotPresent) => Ok(None),
-            Ok(name) if name == "0" => Ok(None),
+            Ok(name) if name.trim() == "0" || name.trim().is_empty() => Ok(None),
             Ok(name) => Self::from_name(&name.trim().to_ascii_lowercase())
                 .map(Some)
                 .with_context(|| {
-                    format!("VICTORY_FSR_4K={name}: expected quality, balanced, performance or 0")
+                    format!("{var}={name}: expected quality, balanced, performance or 0")
                 }),
             Err(error) => Err(error.into()),
         }
@@ -61,15 +94,20 @@ impl FsrPreset {
         }
     }
 
-    pub(super) fn render_size(self) -> [u32; 2] {
-        [3840.0, 2160.0].map(|size| (size * self.render_scale()) as u32)
+    pub(super) fn render_size(self, output: FsrOutput) -> [u32; 2] {
+        let [w, h] = output.dims();
+        [w as f32, h as f32].map(|size| (size * self.render_scale()) as u32)
     }
 }
 
-pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Result<()> {
+pub(super) fn prepare_fsr(
+    image: &mut PreparedImage,
+    preset: FsrPreset,
+    output: FsrOutput,
+) -> Result<()> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
-        "FSR at 4K is unavailable for this retail game build"
+        "FSR profile is unavailable for this retail game build"
     );
     ensure!(
         *field::<16>(image, SDR_MODE)? == STOCK_SDR_MODE,
@@ -101,6 +139,41 @@ pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Re
             "Unexpected Series X FSR scale instructions"
         );
     }
+    let [ow, oh] = output.dims();
+    if output != FsrOutput::P4k {
+        let mode = field::<16>(image, SDR_MODE)?;
+        mode[..4].copy_from_slice(&ow.to_le_bytes());
+        mode[4..8].copy_from_slice(&oh.to_le_bytes());
+
+        let texture = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex2d,
+            width: ow,
+            height: oh,
+            depth_or_array: 1,
+            mips: 1,
+            format: 28,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_D_X,
+        })
+        .map_err(|error| anyhow::anyhow!("FSR {} SDR layout: {error:?}", output.tag()))?;
+        let pool_size =
+            u32::try_from((texture.size.next_multiple_of(64 * 1024) * 2).next_multiple_of(2 << 20))?;
+        let reservation = field::<5>(image, 0x0247_ad4a)?;
+        ensure!(
+            *reservation == [0xb9, 0, 0, 0, 4],
+            "Unexpected Series X scanout reservation"
+        );
+        reservation[1..].copy_from_slice(&pool_size.to_le_bytes());
+
+        const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
+        let viewport = field::<8>(image, UI_VIEWPORT_LOAD)?;
+        ensure!(
+            *viewport == [0xc5, 0xfb, 0x10, 0x0d, 0x10, 0xf0, 0x13, 0x05],
+            "Unexpected Settings viewport size load"
+        );
+        let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
+        viewport[4..].copy_from_slice(&displacement.to_le_bytes());
+    }
     // The original selector has already run its capability check. An
     // explicit FSR session uses renderer 7 every time it queries this.
     *field::<8>(image, 0x007e_9421)? = [0xb8, 7, 0, 0, 0, 0x90, 0x90, 0x90];
@@ -122,20 +195,19 @@ pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Re
         0x0a,
     ];
     if preset != FsrPreset::Quality {
-        // The jump makes the native-scale instruction unreachable. Reuse
-        // its RIP operand bytes for a private literal, leaving the constants
-        // used by other passes unchanged.
         let local_scale = NATIVE_LOAD + 4;
         *field::<4>(image, local_scale)? = preset.render_scale().to_le_bytes();
         let displacement = local_scale as i32 - (QUALITY_LOAD as i32 + 8);
         *field::<4>(image, QUALITY_LOAD + 4)? = displacement.to_le_bytes();
     }
-    let [rw, rh] = preset.render_size();
+    let [rw, rh] = preset.render_size(output);
     println!(
-        "fsr 4.1.2      preset={} ({}x{} -> 3840x2160, quality_mode={})",
+        "fsr 4.1.2      preset={} ({}x{} -> {}x{}, quality_mode={})",
         preset.name(),
         rw,
         rh,
+        ow,
+        oh,
         preset.mode()
     );
     Ok(())
@@ -172,7 +244,7 @@ mod tests {
             let mut image = victory_loader::prepare(&bytes).unwrap();
             let scanout = *field::<5>(&mut image, 0x0247_ad4a).unwrap();
             let settings = *field::<8>(&mut image, 0x0580_48d4).unwrap();
-            prepare_fsr_4k(&mut image, preset).unwrap();
+            prepare_fsr(&mut image, preset, FsrOutput::P4k).unwrap();
             assert_eq!(*field::<16>(&mut image, SDR_MODE).unwrap(), STOCK_SDR_MODE);
             assert_eq!(*field::<5>(&mut image, 0x0247_ad4a).unwrap(), scanout);
             assert_eq!(*field::<8>(&mut image, 0x0580_48d4).unwrap(), settings);
@@ -184,7 +256,7 @@ mod tests {
                 *field::<4>(&mut image, 0x028e_f69b).unwrap(),
                 u32::from(preset.mode()).to_le_bytes()
             );
-            assert_eq!(preset.render_size(), size);
+            assert_eq!(preset.render_size(FsrOutput::P4k), size);
             let disp = i32::from_le_bytes(*field::<4>(&mut image, 0x028e_f6b6).unwrap());
             let reference = 0x028e_f6ba_u32.wrapping_add_signed(disp);
             let scale = f32::from_le_bytes(*field::<4>(&mut image, reference).unwrap());

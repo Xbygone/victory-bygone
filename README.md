@@ -43,7 +43,13 @@ An open-source **Xbox Series X|S (Scarlett) GDK & Direct3D 12 compatibility and 
 - **Console Texture Formats 189–191 (PR #225):** Added layout mappings for console formats `189`, `190`, and `191` in `crates/victory-formats/src/texture.rs`.
 - **Sparse Interior-Page Texture Recovery, Full-Queue Remap Rescan & Depth-Only Shadow Prewarm (`v11` / DexNom `921d8d3b`):** Added `any_mapped()` / `mapped_regions()`, full-range remap rescan on overflow, and `early_depth` PSO prewarming.
 
-### 7. Parallel PSO Library Loader & RDNA4 Stability
+### 7. Hybrid PC Conversion (`v13`): Persistent PC-Linear Texture Cache, Native 1080p FSR 4.1.2 + 2× FSR 3 FG & Pooled Upload Buffers
+- **Persistent PC-Linear Texture Cache (`crates/victory-gpu/src/tex_cache.rs`, `texture.rs`):** Opt-in (`VICTORY_PC_TEX_CACHE=1`, configurable cap `VICTORY_PC_TEX_CACHE_MB=4096`) content-addressed disk cache under `<VICTORY_CACHE_DIR>/pc_textures/`. Pre-detiled PC-linear staging payloads (>= 64 KiB) load directly via `memcpy` on cache hits, skipping CPU Xbox-swizzle detiling completely on reloads, evictions, and subsequent sessions; misses persist asynchronously on a background thread with zero frame stutter.
+- **Fixed Lockless Texture Refresh Bug (`crates/victory-gpu/src/texture.rs`):** Fixed `VICTORY_REFRESH_LOCKLESS=1` so unchanged textures return `0` bytes (preventing per-frame re-uploads) and `on_demand` streamed textures skip the double-read/double-hash path.
+- **Native 1080p FSR 4.1.2 + 2× FSR 3 Frame Generation (`apps/victory/src/fsr_4k.rs`, `run.rs`):** Added `VICTORY_FSR_1080P=quality|balanced|performance` (`1280x720 → 1920x1080` Quality, `1129x635 → 1920x1080` Balanced, `960x540 → 1920x1080` Performance), cutting shaded pixels by 2.25×, output/post-process/FG pixels by 4× vs 4K, and freeing ~1.5 GB of VRAM for open-world textures.
+- **Pooled HostList Upload Buffers (`crates/victory-gpu/src/host.rs`, PR #57):** Added power-of-2 size-class upload/shared buffer pool (`VICTORY_UPLOAD_POOL_MB`, default `512` MiB) with gentle pressure trimming down to `SPARE_MOST_LIMITED`, eliminating thousands of per-frame buffer allocations.
+
+### 8. Parallel PSO Library Loader & RDNA4 Stability
 - Parallelized pipeline library loading (`VICTORY_LIBRARY_LOCK=store`, `VICTORY_PIPELINE_LOWEST=0`, `VICTORY_PIPELINE_WAIT_MS=50`), cutting cold-scene pipeline stall times by **32×** (`6,902 ms → 215 ms`).
 - Added Win32 SEH guard around driver PSO creation, RDNA4 wave-op / helper-lane fixes, null-CBV protection, and opt-in scoped enhanced UAV barriers (`VICTORY_SMART_BARRIERS=0|1|2`).
 
