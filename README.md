@@ -30,7 +30,17 @@ An open-source **Xbox Series X|S (Scarlett) GDK & Direct3D 12 compatibility and 
 - **Raw Buffer View Clamping (PR #24 by lichenlang89 / CuteBooty):** Clamps out-of-bounds raw buffer SRVs/UAVs to the host shadow buffer extent in `crates/victory-gpu/src/descriptor/host.rs`.
 - **Dynamic Descriptor Slot Heap Identity (PR #28 by wike1701 / fxceless):** Tags every `HostHeap` with a monotonic `NEXT_ID` so stale command lists resetting after heap replacement cannot free live dynamic descriptor slots belonging to another list.
 
-### 5. Parallel PSO Library Loader & RDNA4 Stability
+### 5. AMD FSR 3 Frame Generation (`v11`, Native Series X & Series S)
+- Added `crates/victory-gpu/src/fsr_fg.rs` (FidelityFX SDK 2.x DX12 frame interpolation swap chain, adapted from **trustno1-coder/VIctory-NVIDIA** `29d8dbf7`, GPL-3.0) wired directly into `crates/victory-gpu/src/host.rs` (`CreateSwapChainForHwnd`, `ResizeBuffers`, `present_planes`) and `crates/victory-hle/src/modules/fidelityfx.rs`.
+- Captures live depth, motion vectors, jitter, camera near/far/FOV, and HUD-less color directly from the host FidelityFX upscaler dispatch so **2× AMD FSR 3 Frame Generation** runs on **AMD Radeon GPUs (RX 9000 / RDNA4, RDNA3, RDNA2)** on both **Native Series X** and **Series S** profiles (falls back safely to plain DXGI if DLLs are absent).
+- Enabled with `VICTORY_FSR_FRAMEGEN=1` and user-supplied AMD FidelityFX SDK 2.x DLLs (`amd_fidelityfx_loader_dx12.dll` + `amd_fidelityfx_framegeneration_dx12.dll`, never shipped in this repository) placed in `VICTORY_FIDELITYFX_DIR` or `fidelityfx\` beside `victory.exe`.
+
+### 6. Sparse Interior-Page Texture Recovery, Full-Queue Remap Rescan & Depth-Only Shadow Prewarm (`v11`)
+- **Interior-Page Streamed Texture Recovery (`crates/victory-gpu/src/texture.rs`):** Added `any_mapped()` and `mapped_regions()` (from **DexNom/VIctory** `921d8d3b`) so streamed textures whose interior mip pages are committed (without page 0) still upload instead of being skipped.
+- **Full-Queue Remap Rescan (`crates/victory-gpu/src/descriptor/host.rs`):** Merges overlapping memory remap notifications in `remapped()` and falls back to a full-range rescan `(0, u64::MAX)` on queue overflow instead of silently dropping notifications.
+- **Depth-Only Shadow/Prepass Pipeline Priority (`crates/victory-gpu/src/pipeline/host.rs`, `make.rs`):** Added `GraphicsState::writes_depth_only()` and an `early_depth` queue so shadow maps and depth prepasses prewarm ahead of speculative material pipelines, eliminating missing shadows during scene loads.
+
+### 7. Parallel PSO Library Loader & RDNA4 Stability
 - Parallelized pipeline library loading (`VICTORY_LIBRARY_LOCK=store`, `VICTORY_PIPELINE_LOWEST=0`, `VICTORY_PIPELINE_WAIT_MS=50`), cutting cold-scene pipeline stall times by **32×** (`6,902 ms → 215 ms`).
 - Added Win32 SEH guard around driver PSO creation, RDNA4 wave-op / helper-lane fixes, null-CBV protection, and opt-in scoped enhanced UAV barriers (`VICTORY_SMART_BARRIERS=0|1|2`).
 
@@ -99,5 +109,5 @@ set VICTORY_PORT_JOURNAL=1
 
 ## Credits & License
 
-- Built on upstream **VIctory** and community renderer/RDNA4 research by **fxceless**, **beloooo**, **Geckomacabre**, **Ahyildiz**, **Indy2l**, **CuteBooty**, **lichenlang89**, **wike1701**, and contributors.
+- Built on upstream **VIctory** and community renderer/RDNA4 research by **fxceless**, **beloooo**, **Geckomacabre**, **Ahyildiz**, **Indy2l**, **CuteBooty**, **lichenlang89**, **wike1701**, **DexNom**, **trustno1-coder**, and contributors.
 - Licensed under **GNU General Public License v3.0 or later** — see [LICENSE](LICENSE).

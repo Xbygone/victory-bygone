@@ -641,6 +641,8 @@ fn record_dispatch(
     let output = dispatch.resources[6].resource.cast::<Object>();
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
+    let mut slot_textures: [Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>; 7] =
+        [const { None }; 7];
     let mut backing_extents = [None; 7];
     for (index, r) in dispatch.resources.iter_mut().enumerate() {
         if r.resource.is_null() {
@@ -659,7 +661,7 @@ fn record_dispatch(
             list.texture(r.resource.cast::<Object>(), w)
                 .filter(|&(_, state)| state == w)
         });
-        let Some((texture, _)) = texture else {
+        let Some((texture, state)) = texture else {
             once!(
                 warn,
                 index,
@@ -688,6 +690,7 @@ fn record_dispatch(
             return PARAMETER;
         }
         r.resource = texture.as_raw();
+        slot_textures[index] = Some((texture.clone(), state));
         textures.push(texture);
     }
     once!(info, formats = ?textures.iter().map(|t| {
@@ -699,6 +702,27 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        if victory_gpu::fsr_fg::noting()
+            && let (Some(depth), Some(motion)) =
+                (slot_textures[1].clone(), slot_textures[2].clone())
+        {
+            victory_gpu::fsr_fg::note_upscale(victory_gpu::fsr_fg::UpscaleInputs {
+                depth,
+                motion,
+                hudless: slot_textures[6].clone(),
+                render_size: dispatch.render_size,
+                output_size,
+                jitter: dispatch.jitter,
+                motion_scale: dispatch.motion_scale,
+                frame_ms: f32::from_bits(dispatch.settings[2]),
+                reset: (dispatch.settings[4] & 0xff) != 0,
+                near: f32::from_bits(dispatch.settings[5]),
+                far: f32::from_bits(dispatch.settings[6]),
+                fov_y: f32::from_bits(dispatch.settings[7]),
+                view_space_to_meters: f32::from_bits(dispatch.settings[8]),
+                flags: ctx.creation.description.flags,
+            });
+        }
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
