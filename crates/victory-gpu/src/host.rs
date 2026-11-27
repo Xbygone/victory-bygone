@@ -9791,7 +9791,31 @@ impl Host {
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Presenter> {
         let hwnd = match title_window() {
-            Some(hwnd) => hwnd,
+            Some(hwnd) => {
+                if std::env::var_os("VICTORY_BORDERLESS").is_some_and(|v| v == "1") {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{
+                        GWL_STYLE, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED,
+                        SWP_SHOWWINDOW, SetWindowLongW, SetWindowPos, WS_POPUP, WS_VISIBLE,
+                    };
+                    // SAFETY: `hwnd` is our own process's top-level window; snapping it to
+                    // borderless (0,0,sw,sh) enables DXGI Independent Flip for AMD FSR 3 FG.
+                    unsafe {
+                        let sw = GetSystemMetrics(SM_CXSCREEN);
+                        let sh = GetSystemMetrics(SM_CYSCREEN);
+                        SetWindowLongW(hwnd.0, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as i32);
+                        SetWindowPos(
+                            hwnd.0,
+                            std::ptr::null_mut(),
+                            0,
+                            0,
+                            sw,
+                            sh,
+                            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                        );
+                    }
+                }
+                hwnd
+            }
             None => window(width, height)?,
         };
         self.log_video_memory("right before the swap chain is made");
