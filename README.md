@@ -35,10 +35,13 @@ An open-source **Xbox Series X|S (Scarlett) GDK & Direct3D 12 compatibility and 
 - Captures live depth, motion vectors, jitter, camera near/far/FOV, and HUD-less color directly from the host FidelityFX upscaler dispatch so **2× AMD FSR 3 Frame Generation** runs on **AMD Radeon GPUs (RX 9000 / RDNA4, RDNA3, RDNA2)** on both **Native Series X** and **Series S** profiles (falls back safely to plain DXGI if DLLs are absent).
 - Enabled with `VICTORY_FSR_FRAMEGEN=1` and user-supplied AMD FidelityFX SDK 2.x DLLs (`amd_fidelityfx_loader_dx12.dll` + `amd_fidelityfx_framegeneration_dx12.dll`, never shipped in this repository) placed in `VICTORY_FIDELITYFX_DIR` or `fidelityfx\` beside `victory.exe`.
 
-### 6. Sparse Interior-Page Texture Recovery, Full-Queue Remap Rescan & Depth-Only Shadow Prewarm (`v11`)
-- **Interior-Page Streamed Texture Recovery (`crates/victory-gpu/src/texture.rs`):** Added `any_mapped()` and `mapped_regions()` (from **DexNom/VIctory** `921d8d3b`) so streamed textures whose interior mip pages are committed (without page 0) still upload instead of being skipped.
-- **Full-Queue Remap Rescan (`crates/victory-gpu/src/descriptor/host.rs`):** Merges overlapping memory remap notifications in `remapped()` and falls back to a full-range rescan `(0, u64::MAX)` on queue overflow instead of silently dropping notifications.
-- **Depth-Only Shadow/Prepass Pipeline Priority (`crates/victory-gpu/src/pipeline/host.rs`, `make.rs`):** Added `GraphicsState::writes_depth_only()` and an `early_depth` queue so shadow maps and depth prepasses prewarm ahead of speculative material pipelines, eliminating missing shadows during scene loads.
+### 6. Specular Reflections Stand-In, AVX2 Shadow Diffing & 16 GB RAM Zero-OOM (`v12`)
+- **Indoor Specular Reflections & Eyes/Skin Fix (`crates/victory-gpu/src/ambient.rs`, `draw.rs`):** Ported full `CS_RayMiss` specular reflections stand-in (`VICTORY_AMBIENT_SPECULAR=1`), depthless opening-scene fallback (`VICTORY_AMBIENT_SPECULAR_BOUND=1`, PR #124), `VICTORY_AMBIENT_ONCE=1`, and indirect-dispatch hook (`ExecuteIndirect`) plus blue-violet/NaN scrubbing across all ambient passes — eliminates glowing sky-blue eyes, mouths, and indoor specular artifacts.
+- **AVX2 Shadow Buffer Compare (PR #145):** Switched `shadow::put_changed` and `Shadow::refresh` (`crates/victory-gpu/src/shadow.rs`) from scalar `dword_runs` to existing 256-bit AVX2 `word_runs`.
+- **Lockless Texture Refresh (PR #59):** Added `VICTORY_REFRESH_LOCKLESS=1` (`crates/victory-gpu/src/texture.rs`) to read non-streaming textures without taking the global mapping lock.
+- **Split-Submission Descriptor Slot Return & Moved-View Min-LOD Fix (PR #223):** `queue.rs::submit_split` now releases fresh dynamic descriptor slots immediately after executing, and `tiles.rs::show_from` preserves `ResourceMinLODClamp` (measured from resource mip 0).
+- **Console Texture Formats 189–191 (PR #225):** Added layout mappings for console formats `189`, `190`, and `191` in `crates/victory-formats/src/texture.rs`.
+- **Sparse Interior-Page Texture Recovery, Full-Queue Remap Rescan & Depth-Only Shadow Prewarm (`v11` / DexNom `921d8d3b`):** Added `any_mapped()` / `mapped_regions()`, full-range remap rescan on overflow, and `early_depth` PSO prewarming.
 
 ### 7. Parallel PSO Library Loader & RDNA4 Stability
 - Parallelized pipeline library loading (`VICTORY_LIBRARY_LOCK=store`, `VICTORY_PIPELINE_LOWEST=0`, `VICTORY_PIPELINE_WAIT_MS=50`), cutting cold-scene pipeline stall times by **32×** (`6,902 ms → 215 ms`).
@@ -109,5 +112,5 @@ set VICTORY_PORT_JOURNAL=1
 
 ## Credits & License
 
-- Built on upstream **VIctory** and community renderer/RDNA4 research by **fxceless**, **beloooo**, **Geckomacabre**, **Ahyildiz**, **Indy2l**, **CuteBooty**, **lichenlang89**, **wike1701**, **DexNom**, **trustno1-coder**, and contributors.
+- Built on upstream **VIctory** and community renderer/RDNA4 research by **fxceless**, **beloooo**, **Geckomacabre**, **Ahyildiz**, **Indy2l**, **CuteBooty**, **lichenlang89**, **wike1701**, **DexNom**, **trustno1-coder**, **mutlusinan**, **Aggjeau**, and contributors.
 - Licensed under **GNU General Public License v3.0 or later** — see [LICENSE](LICENSE).
