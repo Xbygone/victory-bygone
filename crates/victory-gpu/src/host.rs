@@ -9794,11 +9794,13 @@ impl Host {
             Some(hwnd) => {
                 if std::env::var_os("VICTORY_BORDERLESS").is_some_and(|v| v == "1") {
                     use windows_sys::Win32::UI::WindowsAndMessaging::{
-                        GWL_STYLE, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED,
-                        SWP_SHOWWINDOW, SetWindowLongW, SetWindowPos, WS_POPUP, WS_VISIBLE,
+                        GWL_STYLE, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, SWP_ASYNCWINDOWPOS,
+                        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+                        SetWindowLongW, SetWindowPos, WS_POPUP, WS_VISIBLE,
                     };
-                    // SAFETY: `hwnd` is our own process's top-level window; snapping it to
-                    // borderless (0,0,sw,sh) enables DXGI Independent Flip for AMD FSR 3 FG.
+                    // SAFETY: `hwnd` is our own process's top-level window.
+                    // `SWP_ASYNCWINDOWPOS` avoids cross-thread SendMessage deadlock
+                    // against the title's UI thread while snapping to borderless fullscreen.
                     unsafe {
                         let sw = GetSystemMetrics(SM_CXSCREEN);
                         let sh = GetSystemMetrics(SM_CYSCREEN);
@@ -9810,7 +9812,11 @@ impl Host {
                             0,
                             sw,
                             sh,
-                            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                            SWP_ASYNCWINDOWPOS
+                                | SWP_FRAMECHANGED
+                                | SWP_NOACTIVATE
+                                | SWP_NOZORDER
+                                | SWP_SHOWWINDOW,
                         );
                     }
                 }
