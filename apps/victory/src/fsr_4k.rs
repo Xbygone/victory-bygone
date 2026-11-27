@@ -144,14 +144,14 @@ pub(super) fn prepare_fsr(
         mode[..4].copy_from_slice(&ow.to_le_bytes());
         mode[4..8].copy_from_slice(&oh.to_le_bytes());
 
-        // Series X's scanout pool assertion at +0x247af2d expects the exact
-        // 34 MiB (0x0220_0000) reservation for 1920x1080 scanout buffers.
+        // Series X's scanout pool assertion at +0x247af2d checks remaining == 0:
+        // 64 MiB left 34 MiB unused, 34 MiB left 4 MiB unused -> exact size = 30 MiB (0x01E0_0000).
         let reservation = field::<5>(image, 0x0247_ad4a)?;
         ensure!(
             *reservation == [0xb9, 0, 0, 0, 4],
             "Unexpected Series X scanout reservation"
         );
-        const POOL_1080P: u32 = 0x0220_0000;
+        const POOL_1080P: u32 = 0x01E0_0000;
         reservation[1..].copy_from_slice(&POOL_1080P.to_le_bytes());
 
         const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
