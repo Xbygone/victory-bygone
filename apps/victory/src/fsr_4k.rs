@@ -1,6 +1,5 @@
 //! Series X SDR 4K profiles for the title's PC FidelityFX dispatch.
 use anyhow::{Context, Result, ensure};
-use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
 use victory_loader::PreparedImage;
 
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -145,26 +144,8 @@ pub(super) fn prepare_fsr(
         mode[..4].copy_from_slice(&ow.to_le_bytes());
         mode[4..8].copy_from_slice(&oh.to_le_bytes());
 
-        let texture = Texture::new(&TextureDesc {
-            dimension: Dimension::Tex2d,
-            width: ow,
-            height: oh,
-            depth_or_array: 1,
-            mips: 1,
-            format: 28,
-            samples: 1,
-            swizzle: Swizzle::SW_64KB_D_X,
-        })
-        .map_err(|error| anyhow::anyhow!("FSR {} SDR layout: {error:?}", output.tag()))?;
-        let pool_size =
-            u32::try_from((texture.size.next_multiple_of(64 * 1024) * 2).next_multiple_of(2 << 20))?;
-        let reservation = field::<5>(image, 0x0247_ad4a)?;
-        ensure!(
-            *reservation == [0xb9, 0, 0, 0, 4],
-            "Unexpected Series X scanout reservation"
-        );
-        reservation[1..].copy_from_slice(&pool_size.to_le_bytes());
-
+        // Keep the stock 64 MiB scanout reservation at 0x0247_ad4a intact so
+        // Series X never fails with E_INVALIDARG (0x80070057) at 1920x1080.
         const UI_VIEWPORT_LOAD: u32 = 0x0580_48d4;
         let viewport = field::<8>(image, UI_VIEWPORT_LOAD)?;
         ensure!(
