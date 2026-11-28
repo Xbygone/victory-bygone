@@ -179,6 +179,46 @@ fn fit_or_borderless(
     (style, x, y, width, height)
 }
 
+/// Toggles `hwnd` between borderless fullscreen (`WS_POPUP`) and centered
+/// 1280x720 windowed (`WS_OVERLAPPEDWINDOW`) on the creating UI thread.
+fn toggle_borderless(hwnd: HWND) {
+    // SAFETY: `hwnd` belongs to the calling UI thread.
+    unsafe {
+        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+        let sw = wm::GetSystemMetrics(wm::SM_CXSCREEN);
+        let sh = wm::GetSystemMetrics(wm::SM_CYSCREEN);
+        if (style & wm::WS_CAPTION) == 0 {
+            let win_style = (style & !wm::WS_POPUP) | wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE;
+            let w = 1280.min(sw);
+            let h = 720.min(sh);
+            let x = (sw - w) / 2;
+            let y = (sh - h) / 2;
+            wm::SetWindowLongW(hwnd, wm::GWL_STYLE, win_style as i32);
+            wm::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                w,
+                h,
+                wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_SHOWWINDOW,
+            );
+        } else {
+            let clean = (style & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP | wm::WS_VISIBLE;
+            wm::SetWindowLongW(hwnd, wm::GWL_STYLE, clean as i32);
+            wm::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                sw,
+                sh,
+                wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_SHOWWINDOW,
+            );
+        }
+    }
+}
+
 /// A console title sizes its window to its render target (
 /// the title: 3840x2160 on a Series X), which can exceed the host's screen.
 /// A top-level window larger than the work area is shrunk to fit, keeping
@@ -294,6 +334,16 @@ extern "system" fn window_proc(
     // the title aborts itself about half a minute later. A console has no window
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
+        return 0;
+    }
+    // Live borderless fullscreen <-> windowed toggle on F11 (0x7A) or Alt+Enter
+    // (WM_SYSKEYDOWN + 0x0D), executed on the window's own UI thread.
+    let repeat = (lparam & (1 << 30)) != 0;
+    if !repeat
+        && ((message == wm::WM_KEYDOWN && wparam == 0x7A)
+            || (message == wm::WM_SYSKEYDOWN && wparam == 0x0D))
+    {
+        toggle_borderless(hwnd);
         return 0;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.

@@ -1503,6 +1503,30 @@ mod host {
                 tracing::info!("mouse look unlocked (menu key)");
             }
 
+            // Optional click-to-lock (`VICTORY_MOUSE_AUTOLOCK=1`): clicking
+            // inside the foreground game window locks mouse look automatically
+            // (Esc/P/F2/` unlocks it again).
+            if !self.mouse_locked
+                && std::env::var_os("VICTORY_MOUSE_AUTOLOCK").is_some_and(|v| v == "1")
+                && key_down(0x01)
+                && !key_down(0x1B)
+                && !key_down(i32::from(b'P'))
+            {
+                if let Some((l, t, r, b)) = client_rect_screen(hwnd) {
+                    let mut click_pos = POINT::default();
+                    // SAFETY: valid pointer to initialized POINT.
+                    if unsafe { GetCursorPos(&mut click_pos) } != 0
+                        && (l..r).contains(&click_pos.x)
+                        && (t..b).contains(&click_pos.y)
+                    {
+                        self.mouse_locked = true;
+                        self.just_locked = true;
+                        self.mouse_look.reset();
+                        tracing::info!("mouse look auto-locked on click");
+                    }
+                }
+            }
+
             mouse_window::capture(self.mouse_locked.then_some(hwnd));
             let vehicle_key = self.mouse_locked && (key_down(i32::from(b'F')) || key_down(0x72));
             if vehicle_key && !self.vehicle_key_down {
