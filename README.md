@@ -53,6 +53,12 @@ An open-source **Xbox Series X|S (Scarlett) GDK & Direct3D 12 compatibility and 
 - Parallelized pipeline library loading (`VICTORY_LIBRARY_LOCK=store`, `VICTORY_PIPELINE_LOWEST=0`, `VICTORY_PIPELINE_WAIT_MS=50`), cutting cold-scene pipeline stall times by **32×** (`6,902 ms → 215 ms`).
 - Added Win32 SEH guard around driver PSO creation, RDNA4 wave-op / helper-lane fixes, null-CBV protection, and opt-in scoped enhanced UAV barriers (`VICTORY_SMART_BARRIERS=0|1|2`).
 
+### 9. RAGE 9 Engine LOD/Cull Knobs, Async Audio & Controller-less KBM (`v14`)
+- **Byte-Verified Engine Quality Knobs (`crates/victory-loader/src/engine.rs`, `patch.rs`):** Ported from **ToLIManl/VIctory-Hydra** (Stage 14, GPL-3.0). Opt-in switches (`VICTORY_LOW_SHADOWS=1024`, `VICTORY_LOW_VOLUMETRIC=1`, `VICTORY_LOD_SCALE=0.25`, `VICTORY_SMALL_CULL=3.5`, `VICTORY_VEHICLE_LOD_BIAS=1.5`) reduce open-world draw calls by **~48%** (`12,400 → 6,415 draws/frame`).
+- **Async Opus Audio Worker (`VICTORY_APU_ASYNC=1`):** Ported from **makenomistakesfaster/VIctory-9060xt-v13** (`crates/victory-hle/src/modules/apu.rs`, GPL-3.0) to offload Opus decoding off title threads onto a dedicated per-connection worker thread.
+- **Controller-less Keyboard & Mouse (`VICTORY_KBM_GTA=1`, `VICTORY_MOUSE_AUTOLOCK=1`):** Left-clicking inside the foreground game window locks mouse look; `Esc`, `P`, `F2`, or `` ` `` unlocks the cursor immediately for menus.
+- **UI-Thread Borderless Fullscreen + Live Toggle (`VICTORY_BORDERLESS=1`):** Applied directly in `CreateWindowExW/A` (`crates/victory-hle/src/modules/lifecycle.rs`) with zero cross-thread `SetWindowPos` deadlocks, plus live **`F11` / `Alt+Enter`** borderless ↔ windowed switching.
+
 ---
 
 ## Measured Benchmarks
@@ -79,37 +85,79 @@ Test rig: **AMD Ryzen 5 7500X3D (6C/12T) · AMD Radeon RX 9060 XT (16 GB VRAM, R
 
 ### Build Release Binary
 ```powershell
-cargo build --release -p victory
+cargo build --release -p victory --locked
 ```
 The compiled executable is output to `target\release\victory.exe`.
+
+### Fetch Official AMD FidelityFX SDK DLLs (Optional, for FSR 4.1.2 + 2× FSR 3 FG)
+Run the helper script to download AMD's signed FidelityFX SDK v2.3.0 DX12 DLLs (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`, `amd_fidelityfx_framegeneration_dx12.dll`) into `fidelityfx\`:
+```powershell
+.\scripts\get-amd-fidelityfx.ps1 -OutDir .\fidelityfx
+```
 
 ### Run a Scarlett Binary
 ```powershell
 .\target\release\victory.exe run "C:\path\to\your\title.exe" --console series-x --execute
 ```
 
-### Recommended Environment Variables (16 GB VRAM / 16 GB RAM, 1080p Native Full RTX)
+### Recommended `v14` Profile (16 GB RAM / 16 GB VRAM, 720p→1080p FSR + 2× FSR 3 FG + KBM)
+> Set `VICTORY_BVH_BUILDER=0` (`VICTORY_BVH_NO_HIT=1`, `VICTORY_AMBIENT=1.0`) for **Performance / Low CPU**, or `VICTORY_BVH_BUILDER=1` (`VICTORY_BVH_NO_HIT=0`, `VICTORY_AMBIENT=0.8`) for **Full Ray Tracing**.
+
 ```bat
-set VICTORY_DISPLAY_MODE=1920x1080
+set VICTORY_FIDELITYFX_DIR=%CD%\fidelityfx
+set VICTORY_FSR_1080P=performance
+set VICTORY_FSR_FRAMEGEN=1
+set VICTORY_FRAMEGEN_HUDLESS=1
 set VICTORY_BORDERLESS=1
-set VICTORY_BVH_BUILDER=1
+set VICTORY_FPS_CAP=240
+
+REM RAGE 9 Engine LOD / Cull / Shadow Knobs
+set VICTORY_LOW_SHADOWS=1024
+set VICTORY_LOW_VOLUMETRIC=1
+set VICTORY_LOD_SCALE=0.25
+set VICTORY_SMALL_CULL=3.5
+set VICTORY_VEHICLE_LOD_BIAS=1.5
+set VICTORY_APU_ASYNC=1
+
+REM Lighting & Anti-Artifact
+set VICTORY_BVH_BUILDER=0
+set VICTORY_BVH_NO_HIT=1
+set VICTORY_AMBIENT=1.0
+set VICTORY_AMBIENT_ONCE=0
+set VICTORY_AMBIENT_AIR=1.5
+set VICTORY_AMBIENT_SPECULAR=1
+set VICTORY_AMBIENT_SPECULAR_BOUND=1
 set VICTORY_RDNA4_FIX=1
+
+REM 16 GB RAM Zero-OOM Memory & Upload Profile
+set VICTORY_TEXTURE_POOL=0
+set VICTORY_CARD_ROOM_FOR_TARGETS_MB=1536
+set VICTORY_CARD_BUFFERS_MB=3072
+set VICTORY_TEXTURE_BUDGET_MB=6656
+set VICTORY_UPLOAD_POOL_MB=512
+set VICTORY_INPLACE=0
+set VICTORY_LEVELS_ON_DEMAND=1
+set VICTORY_WINDOWS_BAR_MB=1024
+set VICTORY_REFRESH_LOCKLESS=1
 set VICTORY_SMART_BARRIERS=0
-set VICTORY_LEVELS_ON_DEMAND=0
-set VICTORY_HEAP_TEXTURES_EVERY=1
-set VICTORY_TEXTURE_BUDGET_MB=8192
-set VICTORY_CARD_BUFFERS_MB=5120
-set VICTORY_MEMORY_CARD_MB=2048
-set VICTORY_LAND_THREADS=4
-set VICTORY_WIDE_THREADS=5
-set VICTORY_ASYNC_SUBMIT=1
-set VICTORY_RELAY=2
+
+REM All 5 GPU Renderer Ports & Async Submission
 set VICTORY_PORT_CONSTANTS=1
 set VICTORY_PORT_DESCRIPTORS=1
-set VICTORY_PORT_DESCRIPTORS_EVERY=4
+set VICTORY_PORT_DESCRIPTORS_EVERY=8
+set VICTORY_PORT_DESCRIPTORS_CHECK=2
 set VICTORY_PORT_CBV=1
 set VICTORY_PORT_GUARD=1
 set VICTORY_PORT_JOURNAL=1
+set VICTORY_WIDE_THREADS=5
+set VICTORY_LAND_THREADS=4
+set VICTORY_ASYNC_SUBMIT=1
+set VICTORY_RELAY=2
+
+REM Keyboard & Mouse (Click window to lock look; Esc/P/F2/` unlocks; F11/Alt+Enter toggles fullscreen)
+set VICTORY_KBM_GTA=1
+set VICTORY_MOUSE_AUTOLOCK=1
+set VICTORY_INPUT_LATCH=1
 ```
 
 ---
@@ -118,5 +166,5 @@ set VICTORY_PORT_JOURNAL=1
 
 ## Credits & License
 
-- Built on upstream **VIctory** and community renderer/RDNA4 research by **fxceless**, **beloooo**, **Geckomacabre**, **Ahyildiz**, **Indy2l**, **CuteBooty**, **lichenlang89**, **wike1701**, **DexNom**, **trustno1-coder**, **mutlusinan**, **Aggjeau**, and contributors.
+- Built on upstream **VIctory** and community renderer/RDNA4 research by **fxceless**, **beloooo**, **Geckomacabre**, **Ahyildiz**, **Indy2l**, **CuteBooty**, **lichenlang89**, **wike1701**, **DexNom**, **trustno1-coder**, **ToLIManl**, **makenomistakesfaster**, **mutlusinan**, **Aggjeau**, and contributors.
 - Licensed under **GNU General Public License v3.0 or later** — see [LICENSE](LICENSE).
