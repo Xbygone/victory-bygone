@@ -6,6 +6,31 @@ const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f
 const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: [u8; 16] = [0, 15, 0, 0, 112, 8, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0];
 
+// The title applies its saved output size (4K on a Series X) instead of the
+// display mode the host reports. These sites make the 1080p profile write
+// 1920x1080 into that setting and keep the smaller back buffers from
+// tripping the 4K pool check. Ported from maren-halv/VIctory-Fast's
+// resolution patch at 2472db10 (GPL-3.0-or-later).
+const OUTPUT_RVA: u32 = 0x0224_352b;
+const OUTPUT_SITE: &[u8] = &[
+    0x8b, 0x0d, 0x9b, 0x03, 0x70, 0x08, // mov ecx, [screen width]
+    0x8b, 0x86, 0x04, 0x02, 0x00, 0x00, // mov eax, [settings+204h]
+    0x39, 0xc1, 0x75, 0x0d, // cmp ecx, eax ; jne
+    0x8b, 0x96, 0x08, 0x02, 0x00, 0x00, // mov edx, [settings+208h]
+    0xe8, 0xea, 0x4b, 0x23, 0x00, 0xeb, 0x20, // call screen-size setter ; jmp end
+    0x8b, 0xbe, 0x08, 0x02, 0x00, 0x00, // mov edi, [settings+208h]
+    0x8b, 0x2d, 0x7c, 0x03, 0x70, 0x08, // mov ebp, [screen height]
+    0x89, 0xc1, 0x89, 0xfa, // mov ecx, eax ; mov edx, edi
+    0xe8, 0xd3, 0x4b, 0x23, 0x00, // call screen-size setter
+    0x39, 0xfd, 0x74, 0x07, 0xb1, 0x01, // cmp ebp, edi ; je ; mov cl, 1
+    0xe8, 0x38, 0x8e, 0xb4, 0xfe, // call height-changed
+];
+const POOL_CHECK_RVA: u32 = 0x0247_af25;
+const POOL_CHECK_SITE: &[u8] = &[0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0x76, 0x01, 0xcc];
+const SET_SCREEN_SIZE: usize = 0x0247_8130;
+const SCREEN_HEIGHT: usize = 0x0a94_38d0;
+const HEIGHT_CHANGED: usize = 0x00d8_c3a0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FsrOutput {
     P1080,
@@ -37,17 +62,27 @@ pub(super) enum FsrPreset {
 
 impl FsrPreset {
     pub(super) fn requested() -> Result<Option<(Self, FsrOutput)>> {
-        if let Some(p) = Self::from_env("VICTORY_FSR_1080P")? {
+        Self::requested_with(|name| std::env::var(name))
+    }
+
+    fn requested_with<F>(mut lookup: F) -> Result<Option<(Self, FsrOutput)>>
+    where
+        F: FnMut(&str) -> Result<String, std::env::VarError>,
+    {
+        if let Some(p) = Self::from_env_with("VICTORY_FSR_1080P", &mut lookup)? {
             return Ok(Some((p, FsrOutput::P1080)));
         }
-        if let Some(p) = Self::from_env("VICTORY_FSR_4K")? {
+        if let Some(p) = Self::from_env_with("VICTORY_FSR_4K", &mut lookup)? {
             return Ok(Some((p, FsrOutput::P4k)));
         }
         Ok(None)
     }
 
-    fn from_env(var: &str) -> Result<Option<Self>> {
-        match std::env::var(var) {
+    fn from_env_with<F>(var: &str, lookup: &mut F) -> Result<Option<Self>>
+    where
+        F: FnMut(&str) -> Result<String, std::env::VarError>,
+    {
+        match lookup(var) {
             Err(std::env::VarError::NotPresent) => Ok(None),
             Ok(name) if name.trim() == "0" || name.trim().is_empty() => Ok(None),
             Ok(name) => Self::from_name(&name.trim().to_ascii_lowercase())
@@ -140,12 +175,25 @@ pub(super) fn prepare_fsr(
     }
     let [ow, oh] = output.dims();
     if output != FsrOutput::P4k {
+        ensure!(
+            &field_slice(image, OUTPUT_RVA, OUTPUT_SITE.len())?[..] == OUTPUT_SITE,
+            "Unexpected Series X output-size site"
+        );
+        ensure!(
+            &field_slice(image, POOL_CHECK_RVA, POOL_CHECK_SITE.len())?[..] == POOL_CHECK_SITE,
+            "Unexpected Series X back-buffer pool check"
+        );
+
         let mode = field::<16>(image, SDR_MODE)?;
         mode[..4].copy_from_slice(&ow.to_le_bytes());
         mode[4..8].copy_from_slice(&oh.to_le_bytes());
+        field_slice(image, OUTPUT_RVA, OUTPUT_SITE.len())?.copy_from_slice(&output_code(ow, oh));
+        field_slice(image, POOL_CHECK_RVA, POOL_CHECK_SITE.len())?[..8]
+            .copy_from_slice(&pool_check_code());
 
-        // Series X's scanout pool assertion at +0x247af2d checks remaining == 0:
-        // 64 MiB left 34 MiB unused, 34 MiB left 4 MiB unused -> exact size = 30 MiB (0x01E0_0000).
+        // The 1080p path jumps the 4K-sized back-buffer check. Keep the
+        // Series X reservation at 30 MiB (0x01E0_0000): 64 MiB left 34 MiB
+        // unused, 34 MiB left 4 MiB unused.
         let reservation = field::<5>(image, 0x0247_ad4a)?;
         ensure!(
             *reservation == [0xb9, 0, 0, 0, 4],
@@ -202,22 +250,135 @@ pub(super) fn prepare_fsr(
     Ok(())
 }
 
+fn output_code(width: u32, height: u32) -> Vec<u8> {
+    fn rel(to: usize, next: usize) -> [u8; 4] {
+        ((to as i64 - next as i64) as i32).to_le_bytes()
+    }
+
+    let at = OUTPUT_RVA as usize;
+    let mut code = Vec::with_capacity(OUTPUT_SITE.len());
+    code.push(0xb8); // mov eax, width
+    code.extend(width.to_le_bytes());
+    code.extend([0x89, 0x86, 0x04, 0x02, 0x00, 0x00]); // mov [settings+204h], eax
+    code.push(0xbf); // mov edi, height
+    code.extend(height.to_le_bytes());
+    code.extend([0x89, 0xbe, 0x08, 0x02, 0x00, 0x00]); // mov [settings+208h], edi
+    code.extend([0x8b, 0x2d]); // mov ebp, [screen height]
+    code.extend(rel(SCREEN_HEIGHT, at + code.len() + 4));
+    code.extend([0x89, 0xc1, 0x89, 0xfa]); // mov ecx, eax ; mov edx, edi
+    code.push(0xe8); // call screen-size setter
+    code.extend(rel(SET_SCREEN_SIZE, at + code.len() + 4));
+    let end = OUTPUT_SITE.len();
+    code.extend([0x39, 0xfd, 0x74, (end - (code.len() + 4)) as u8]);
+    code.extend([0xb1, 0x01, 0xe8]);
+    code.extend(rel(HEIGHT_CHANGED, at + code.len() + 4));
+    code.extend([0xeb, (end - (code.len() + 2)) as u8]);
+    code.resize(end, 0xcc);
+    code
+}
+
+fn pool_check_code() -> Vec<u8> {
+    let mut code = POOL_CHECK_SITE[..8].to_vec();
+    code[6] = 0xeb; // jump over the 4K-only pool assertion
+    code
+}
+
 fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8; N]> {
+    field_slice(image, rva, N)?
+        .try_into()
+        .context("Invalid display profile field length")
+}
+
+fn field_slice(image: &mut PreparedImage, rva: u32, len: usize) -> Result<&mut [u8]> {
     let offset = image
         .info
         .rva_to_file_offset(rva)
         .context("Display profile field missing")? as usize;
     image
         .bytes
-        .get_mut(offset..offset + N)
-        .context("Incomplete display profile field")?
-        .try_into()
-        .context("Invalid display profile field length")
+        .get_mut(offset..offset + len)
+        .context("Incomplete display profile field")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_output_block_is_the_titles() {
+        let bytes = OUTPUT_SITE;
+        assert_eq!(bytes.len(), 61);
+        let target = |op_end: usize| {
+            (OUTPUT_RVA as usize + op_end) as i64
+                + i64::from(i32::from_le_bytes(
+                    bytes[op_end - 4..op_end].try_into().unwrap(),
+                ))
+        };
+        assert_eq!(target(27), SET_SCREEN_SIZE as i64);
+        assert_eq!(target(50), SET_SCREEN_SIZE as i64);
+        assert_eq!(target(61), HEIGHT_CHANGED as i64);
+        assert_eq!(target(41), SCREEN_HEIGHT as i64);
+        assert_eq!(target(6), (SCREEN_HEIGHT - 4) as i64, "the width before it");
+        assert_eq!((bytes[14], 16 + bytes[15] as usize), (0x75, 29));
+        assert_eq!((bytes[27], 29 + bytes[28] as usize), (0xeb, 61));
+        assert_eq!((bytes[52], 54 + bytes[53] as usize), (0x74, 61));
+    }
+
+    #[test]
+    fn fsr_1080p_env_selects_the_1080p_output() {
+        let requested = FsrPreset::requested_with(|name| match name {
+            "VICTORY_FSR_1080P" => Ok("performance".to_owned()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap();
+        assert_eq!(requested, Some((FsrPreset::Performance, FsrOutput::P1080)));
+        assert_eq!(FsrOutput::P1080.dims(), [1920, 1080]);
+    }
+
+    #[test]
+    fn output_patch_sets_the_title_to_1080p() {
+        let code = output_code(1920, 1080);
+        assert_eq!(code.len(), OUTPUT_SITE.len());
+        assert_eq!(&code[1..5], &1920u32.to_le_bytes());
+        assert_eq!(&code[12..16], &1080u32.to_le_bytes());
+        assert_eq!(&code[5..11], &[0x89, 0x86, 0x04, 0x02, 0x00, 0x00]);
+        assert_eq!(&code[16..22], &[0x89, 0xbe, 0x08, 0x02, 0x00, 0x00]);
+
+        let target = |op_end: usize| {
+            (OUTPUT_RVA as usize + op_end) as i64
+                + i64::from(i32::from_le_bytes(
+                    code[op_end - 4..op_end].try_into().unwrap(),
+                ))
+        };
+        assert_eq!(target(28), SCREEN_HEIGHT as i64);
+        assert_eq!(target(37), SET_SCREEN_SIZE as i64);
+        assert_eq!(target(48), HEIGHT_CHANGED as i64);
+        assert_eq!(41 + code[40] as usize, code.len());
+        assert_eq!(50 + code[49] as usize, code.len());
+        assert!(code[50..].iter().all(|&byte| byte == 0xcc));
+        assert_eq!(
+            pool_check_code(),
+            [0x48, 0x3d, 0xff, 0xff, 0x1f, 0x00, 0xeb, 0x01]
+        );
+    }
+
+    #[test]
+    fn fsr_1080p_overrides_the_titles_saved_4k_output() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let mut image = victory_loader::prepare(&bytes).unwrap();
+        prepare_fsr(&mut image, FsrPreset::Performance, FsrOutput::P1080).unwrap();
+        assert_eq!(
+            &field_slice(&mut image, OUTPUT_RVA, OUTPUT_SITE.len()).unwrap()[..],
+            &output_code(1920, 1080)[..]
+        );
+        assert_eq!(
+            &field_slice(&mut image, POOL_CHECK_RVA, 8).unwrap()[..],
+            &pool_check_code()[..]
+        );
+    }
 
     #[test]
     fn fsr_presets_leave_the_stock_scanout_and_settings_viewport() {
