@@ -31,6 +31,9 @@ pub(crate) enum Role {
     Radiance,
     /// Adds the lamps' light to what the air scatters.
     Air,
+    /// Filters the light transparent surfaces and particles get (`CS_SpatialFilterAlpha`,
+    /// `VICTORY_AMBIENT_ALPHA`; ported from lobomfz/VIctory-xmem PR #186).
+    Alpha,
     /// Gives reflection rays that found nothing the sky's light
     /// (`CS_RayMiss_<8hex>_`, not `CS_RayMiss_Volumetrics` or screen probes).
     Miss,
@@ -45,6 +48,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
         Some(Role::Air)
+    } else if alpha() > 0.0 && has(b"CS_SpatialFilterAlpha") {
+        Some(Role::Alpha)
     } else if is_miss(container) {
         Some(Role::Miss)
     } else {
@@ -69,6 +74,7 @@ pub(crate) const LIGHT: (u8, u32) = (1, 176);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 pub(crate) const AIR: (u8, u32) = (1, 32);
+pub(crate) const ALPHA: (u8, u32) = (1, 24);
 pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
 pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
 pub(crate) const MISS_OPAQUE: u32 = 0;
@@ -147,6 +153,19 @@ fn air() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
         let set = std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default();
+        set.trim()
+            .parse()
+            .ok()
+            .filter(|v: &f32| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
+/// Bounds indoor dust/particle light volume (`VICTORY_AMBIENT_ALPHA=<multiple>`, default `1.0`).
+fn alpha() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_ALPHA").unwrap_or_else(|_| "1".into());
         set.trim()
             .parse()
             .ok()
@@ -710,6 +729,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Air && (constant > 0.0 || air() == 0.0) {
         return false;
     }
+    if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
+        return false;
+    }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -730,7 +752,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[7] = views.depth_size[1];
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
-    words[10] = air().to_bits();
+    words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
     // SAFETY: open list with view heap set; textures are in states the views need.
@@ -753,7 +775,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(
+            Role::Air | Role::Alpha => run(
                 &pass.air,
                 views.size[0].div_ceil(8),
                 views.size[1].div_ceil(8),
