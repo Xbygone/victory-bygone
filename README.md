@@ -18,21 +18,19 @@ You do **not** need to write `.bat` files or edit environment variables by hand.
    - Double-click **`Bygone-Launcher.cmd`** in the repository root.
    - *(Why `.cmd` + PowerShell WPF instead of an `.exe`? Because every line is plain, inspectable text — no unsigned executables in the repository and no antivirus false positives.)*
 3. **One-Click Setup & Play:**
-   - In the **Play & Setup** tab, click **`Build victory.exe`** (compiles from source) and **`Get FidelityFX DLLs`** (fetches AMD's official signed FidelityFX SDK 2.3.0 DX12 DLLs).
-   - *(Optional)* Click **`Generate KBM Icons`** to build PC keyboard/mouse prompt icons aligned with GTA-style PC controls.
-   - Click **`Browse...`** to select your legally obtained Scarlett title executable, choose a preset (**`Performance (RT Off)`**, **`Balanced (FSR Quality)`**, or **`Full RTX (BVH On)`**), and click **`LAUNCH GAME`**.
+   - If `victory.exe` or AMD FidelityFX DLLs aren't installed yet, the launcher shows a setup bar at the top with **`Build victory.exe`** and **`Get FSR DLLs`** buttons.
+   - Click **`Browse`** to select your legally obtained Scarlett title executable, pick a preset (**`Performance`**, **`Balanced`**, or **`Full RTX`**), and click **`Play`**.
 
-All settings are saved automatically to `%LOCALAPPDATA%\VIctory\bygone-launcher.json` and can be fine-tuned across 5 tabs (**Play & Setup**, **Graphics & FSR**, **RAGE 9 Engine**, **Memory, CPU & Ports**, **Keyboard & Mouse**).
+All settings are saved automatically to `%LOCALAPPDATA%\VIctory\bygone-launcher.json`, with an optional **`Advanced`** section for shadows, texture budget, cache folder, KBM icon generation, and save backups.
 
 ---
 
 ## What's New in `bygone-v16`
 
 ### 1. Zero-EXE Bygone Launcher (`Bygone-Launcher.cmd` + `launcher/Bygone-Launcher.ps1`)
-- Native dark-themed Windows WPF GUI with **zero compiled binaries** in the repo.
-- **3 One-Click Presets:** `Performance (RT Off)`, `Balanced (FSR Quality)`, and `Full RTX (BVH On)`.
-- **Full Fine-Tuning:** Exposes every `VICTORY_*` knob (FSR 1080p mode, 2× FSR 3 Frame Generation, HUD-less FG, Borderless, FPS Cap, BVH/RT, Ambient/Air/Alpha/Specular, all 5 RAGE 9 LOD/Cull knobs, Memory budgets, `LEVELS_ON_DEMAND`, `CARD_AWAKE`, CPU thread counts, all 5 GPU renderer ports, Async Opus audio, KBM mouse autolock, and PC icon stream replacement).
-- **1-Click Tools:** Build `victory.exe`, Download AMD FidelityFX DLLs, Generate PC KBM Icons, Backup Saves, Open Cache Folder.
+- Clean, minimal Windows WPF GUI with **zero compiled binaries** in the repo and non-blocking process launch.
+- **3 One-Click Presets:** `Performance` (RT Off), `Balanced` (FSR Quality), and `Full RTX` (BVH On).
+- **Simple Core Controls:** Upscaling (`1080p Performance / Balanced / Quality / Native`), FPS Cap, 2× FSR 3 Frame Generation, Ray Tracing (BVH), Borderless Fullscreen, and Keyboard & Mouse + PC Icons, plus a collapsible **Advanced** drawer for setup tools and fine-tuning.
 
 ### 2. Indoor Dust / Particle Alpha Volume Control (`VICTORY_AMBIENT_ALPHA`)
 - Ported from **lobomfz/VIctory-xmem** (PR #186, GPL-3.0) into `crates/victory-gpu/src/ambient.rs` and `draw.rs`.
