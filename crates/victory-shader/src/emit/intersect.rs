@@ -37,23 +37,6 @@ thread_local! {
     /// and their directory.)
     pub(in crate::emit) static TEST_MEMORY: std::cell::Cell<Option<(u32, u64)>> =
         const { std::cell::Cell::new(None) };
-    /// The tests' way to translate as with `VICTORY_BVH_NO_HIT=1` ([`no_hit`]).
-    pub(in crate::emit) static TEST_NO_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether a ray-tracing node test answers "no hit" and reads nothing
-/// (`VICTORY_BVH_NO_HIT=1`; off by default; never with `VICTORY_BVH_BUILDER=1`).
-///
-/// Prevents uninitialized BVH walks from reading garbage memory (purple/blue
-/// foliage specks & blown-out GI) and burning 65,535 steps per wave when the
-/// BVH builder is not running.
-fn no_hit() -> bool {
-    #[cfg(test)]
-    if TEST_NO_HIT.get() {
-        return true;
-    }
-    std::env::var_os("VICTORY_BVH_NO_HIT").is_some_and(|v| v == "1")
-        && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1")
 }
 
 /// Where the instruction's node is.
@@ -152,19 +135,6 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
-        if no_hit() {
-            let _ = &ray;
-            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
-            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
-            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
-            let none = self.s.m.i32(bvh::NONE);
-            for (k, miss) in bvh::MISS.into_iter().enumerate() {
-                let miss = self.s.m.i32(miss.to_bits());
-                let r = self.s.m.select(c, is_box, none, miss);
-                self.write(inst, Reg::V(dst + k as u8), r, guard);
-            }
-            return Ok(());
-        }
         let at = match nodes {
             BvhNodes::Resource => {
                 let src = self

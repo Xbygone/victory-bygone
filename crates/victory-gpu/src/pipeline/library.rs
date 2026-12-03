@@ -50,7 +50,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -62,9 +62,131 @@ pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
-/// The folder the library is kept in.
+/// The folder the library is kept in (`use_pipeline_cache`, falling back to
+/// `VICTORY_CACHE_DIR/pipelines` outside unit tests).
 pub(super) fn folder() -> Option<PathBuf> {
-    DIR.get().cloned()
+    if let Some(dir) = DIR.get() {
+        return Some(dir.clone());
+    }
+    #[cfg(not(test))]
+    if let Some(root) = std::env::var_os("VICTORY_CACHE_DIR") {
+        let root = PathBuf::from(root);
+        if !root.as_os_str().is_empty() {
+            return Some(root.join("pipelines"));
+        }
+    }
+    None
+}
+
+/// D3D12/DXGI error codes indicating an incompatible, stale, or corrupted
+/// on-disk `ID3D12PipelineLibrary` blob that should be rebuilt cleanly.
+const D3D12_ERROR_ADAPTER_NOT_FOUND: i32 = 0x887E_0001_u32 as i32;
+const D3D12_ERROR_DRIVER_VERSION_MISMATCH: i32 = 0x887E_0002_u32 as i32;
+const DXGI_ERROR_DRIVER_INTERNAL_ERROR: i32 = 0x887A_0020_u32 as i32;
+const E_INVALIDARG_HR: i32 = 0x8007_0057_u32 as i32;
+
+fn library_rejection_reason(hr: i32) -> &'static str {
+    match hr {
+        D3D12_ERROR_ADAPTER_NOT_FOUND => "adapter not found / mismatch",
+        D3D12_ERROR_DRIVER_VERSION_MISMATCH => "driver version mismatch",
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR => "driver internal error",
+        E_INVALIDARG_HR => "invalid or corrupted library blob",
+        _ => "rejected by D3D12 runtime",
+    }
+}
+
+fn is_fatal_library_error(hr: i32) -> bool {
+    matches!(
+        hr,
+        D3D12_ERROR_ADAPTER_NOT_FOUND
+            | D3D12_ERROR_DRIVER_VERSION_MISMATCH
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+/// Adapter + driver + translator fingerprint that partitions on-disk
+/// `ID3D12PipelineLibrary` files so different GPUs, driver versions, or
+/// translator builds never clobber or bloat each other's cache blobs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LibraryKey {
+    pub(crate) vendor_id: u32,
+    pub(crate) device_id: u32,
+    pub(crate) subsys_id: u32,
+    pub(crate) revision: u32,
+    pub(crate) luid_low: u32,
+    pub(crate) luid_high: i32,
+    pub(crate) driver_version: i64,
+    pub(crate) translator: &'static str,
+}
+
+impl LibraryKey {
+    fn from_device(device: &ID3D12Device) -> Self {
+        use windows::Win32::Graphics::Dxgi::*;
+        // SAFETY: plain D3D12 query.
+        let luid = unsafe { device.GetAdapterLuid() };
+        let mut key = Self {
+            vendor_id: 0,
+            device_id: 0,
+            subsys_id: 0,
+            revision: 0,
+            luid_low: luid.LowPart,
+            luid_high: luid.HighPart,
+            driver_version: 0,
+            translator: env!("VICTORY_TRANSLATOR"),
+        };
+        // SAFETY: plain DXGI adapter metadata queries.
+        if let Ok(factory) =
+            unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) }
+            && let Ok(adapter) = unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid) }
+        {
+            if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                key.vendor_id = desc.VendorId;
+                key.device_id = desc.DeviceId;
+                key.subsys_id = desc.SubSysId;
+                key.revision = desc.Revision;
+            }
+            if let Ok(ver) = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) } {
+                key.driver_version = ver;
+            }
+        }
+        key
+    }
+
+    /// 16-char hex tag stable across Windows reboots (uses VendorId/DeviceId +
+    /// SubSys/Rev + driver version + shader translator fingerprint, falling
+    /// back to adapter LUID when PCI IDs are unavailable).
+    pub(crate) fn cache_tag(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(&self.vendor_id.to_le_bytes());
+        h.update(&self.device_id.to_le_bytes());
+        h.update(&self.subsys_id.to_le_bytes());
+        h.update(&self.revision.to_le_bytes());
+        h.update(&self.driver_version.to_le_bytes());
+        if self.vendor_id == 0 && self.device_id == 0 {
+            h.update(&self.luid_low.to_le_bytes());
+            h.update(&self.luid_high.to_le_bytes());
+        }
+        h.update(&(self.translator.len() as u64).to_le_bytes());
+        h.update(self.translator.as_bytes());
+        h.finalize().to_hex()[..16].to_owned()
+    }
+
+    pub(crate) fn file_name(&self) -> String {
+        format!("host-pipelines-{}.bin", self.cache_tag())
+    }
+
+    pub(crate) fn next_file_name(&self) -> String {
+        format!("host-pipelines-{}.next", self.cache_tag())
+    }
+}
+
+static LIBRARY_KEY: OnceLock<LibraryKey> = OnceLock::new();
+
+fn active_library_names() -> (String, String) {
+    match LIBRARY_KEY.get() {
+        Some(key) => (key.file_name(), key.next_file_name()),
+        None => (LIBRARY_FILE.to_owned(), NEXT_FILE.to_owned()),
+    }
 }
 
 /// Host pipelines created, loaded from the library, and title pipelines
@@ -206,23 +328,39 @@ enum Blob {
 }
 
 impl Blob {
-    /// The library file in `dir`: a library a save left beside it
-    /// ([`NEXT_FILE`]) takes its place first.
-    fn of(dir: &std::path::Path) -> Blob {
-        let path = dir.join(LIBRARY_FILE);
-        let next = dir.join(NEXT_FILE);
+    fn open_pair(dir: &std::path::Path, file_name: &str, next_name: &str) -> (Blob, Option<PathBuf>) {
+        let path = dir.join(file_name);
+        let next = dir.join(next_name);
         if next.exists() && std::fs::rename(&next, &path).is_err() {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
         }
         if mapped()
             && let Some(file) = Mapped::open(&path)
         {
-            return Blob::Mapped(file);
+            return (Blob::Mapped(file), Some(path));
         }
         match std::fs::read(&path) {
-            Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
-            _ => Blob::None,
+            Ok(bytes) if !bytes.is_empty() => (Blob::Held(bytes), Some(path)),
+            _ => (Blob::None, None),
         }
+    }
+
+    /// The library file in `dir` for `key`, falling back to legacy
+    /// [`LIBRARY_FILE`] if no keyed file exists yet.
+    fn of_key(dir: &std::path::Path, key: &LibraryKey) -> (Blob, Option<PathBuf>) {
+        let (file_name, next_name) = (key.file_name(), key.next_file_name());
+        let (blob, path) = Self::open_pair(dir, &file_name, &next_name);
+        if !blob.bytes().is_empty() {
+            return (blob, path);
+        }
+        Self::open_pair(dir, LIBRARY_FILE, NEXT_FILE)
+    }
+
+    /// The library file in `dir`: a library a save left beside it
+    /// ([`NEXT_FILE`]) takes its place first.
+    #[cfg(test)]
+    fn of(dir: &std::path::Path) -> Blob {
+        Self::open_pair(dir, LIBRARY_FILE, NEXT_FILE).0
     }
 
     fn bytes(&self) -> &[u8] {
@@ -248,39 +386,150 @@ pub(crate) static TRIMMED_BYTES: AtomicU64 = AtomicU64::new(0);
 static TRIMMED_AT: AtomicU64 = AtomicU64::new(0);
 static REPLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// The library calls running now: thread, what (load, make, store,
-/// serialise), the pipeline, and since when (`crate::host::now_us`).
-static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
+/// Fixed slots for tracking in-flight library calls without global lock contention
+/// or per-call string formatting (only formatted inside [`removal_note`]).
+const CALL_SLOTS: usize = 128;
+
+enum CallName {
+    Inline([u8; 64], u8),
+    Heap(String),
+}
+
+impl CallName {
+    fn new(name: &str) -> Self {
+        let bytes = name.as_bytes();
+        if bytes.len() <= 64 {
+            let mut buf = [0u8; 64];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline(buf, bytes.len() as u8)
+        } else {
+            Self::Heap(name.to_owned())
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline(buf, len) => std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or(""),
+            Self::Heap(s) => s,
+        }
+    }
+}
+
+struct ActiveCall {
+    thread: u32,
+    what: &'static str,
+    name: CallName,
+    label: Option<Arc<str>>,
+    since: u64,
+}
+
+struct CallSlot {
+    in_use: AtomicBool,
+    entry: Mutex<Option<ActiveCall>>,
+}
+
+static CALL_SLOTS_TABLE: [CallSlot; CALL_SLOTS] = [const {
+    CallSlot {
+        in_use: AtomicBool::new(false),
+        entry: Mutex::new(None),
+    }
+}; CALL_SLOTS];
+static CALL_OVERFLOW: Mutex<Vec<ActiveCall>> = Mutex::new(Vec::new());
 
 thread_local! {
-    /// The pipeline this thread is making (its shaders), for [`CALLS`].
-    static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// The pipeline this thread is making (its shaders), for [`CALL_SLOTS_TABLE`].
+    static LABEL: std::cell::RefCell<Option<Arc<str>>> = const { std::cell::RefCell::new(None) };
+    /// Whether the pipeline this thread makes has static samplers that should
+    /// bypass the pipeline library (`VICTORY_LIBRARY_STATIC_SAMPLERS=0`).
+    static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether pipelines with static samplers are loaded from and stored in the
+/// library too (default on for RX 9070 XT / AMD parity per `d541332`; set
+/// `VICTORY_LIBRARY_STATIC_SAMPLERS=0` on drivers whose static sampler table
+/// indices shift across processes).
+fn static_samplers_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_none_or(|v| v != "0"))
+}
+
+/// While the returned guard lives, pipelines with static samplers bypass the
+/// library if `VICTORY_LIBRARY_STATIC_SAMPLERS=0` is set.
+pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
+    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
+}
+
+pub(crate) struct StaticSamplers(bool);
+
+impl Drop for StaticSamplers {
+    fn drop(&mut self) {
+        STATIC_SAMPLERS.set(self.0);
+    }
 }
 
 /// Names the pipeline this thread makes next.
 pub(crate) fn label(text: String) {
-    LABEL.with(|l| *l.borrow_mut() = text);
+    let arc: Arc<str> = Arc::from(text);
+    LABEL.with(|l| *l.borrow_mut() = Some(arc));
 }
 
-/// A library call of this thread, listed in [`CALLS`] until dropped.
-struct Call(u32, u64);
+/// A library call of this thread, listed in [`CALL_SLOTS_TABLE`] until dropped.
+struct Call {
+    slot: Option<usize>,
+    thread: u32,
+    since: u64,
+}
 
 fn call(what: &'static str, name: &str) -> Call {
     let (thread, since) = (crate::host::thread_id(), crate::host::now_us());
     let label = LABEL.with(|l| l.borrow().clone());
-    CALLS
+    let active = ActiveCall {
+        thread,
+        what,
+        name: CallName::new(name),
+        label,
+        since,
+    };
+    let start = (thread as usize).wrapping_mul(31) & (CALL_SLOTS - 1);
+    for offset in 0..CALL_SLOTS {
+        let idx = (start + offset) & (CALL_SLOTS - 1);
+        let slot = &CALL_SLOTS_TABLE[idx];
+        if slot
+            .in_use
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            *slot.entry.lock().unwrap_or_else(|e| e.into_inner()) = Some(active);
+            return Call {
+                slot: Some(idx),
+                thread,
+                since,
+            };
+        }
+    }
+    CALL_OVERFLOW
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((thread, what, format!("{name} {label}"), since));
-    Call(thread, since)
+        .push(active);
+    Call {
+        slot: None,
+        thread,
+        since,
+    }
 }
 
 impl Drop for Call {
     fn drop(&mut self) {
-        CALLS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|c| (c.0, c.3) != (self.0, self.1));
+        if let Some(idx) = self.slot {
+            let slot = &CALL_SLOTS_TABLE[idx];
+            *slot.entry.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            slot.in_use.store(false, Ordering::Release);
+        } else {
+            CALL_OVERFLOW
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|c| (c.thread, c.since) != (self.thread, self.since));
+        }
     }
 }
 
@@ -296,24 +545,48 @@ pub(crate) fn removal_note() -> String {
     let now = crate::host::now_us();
     let mut text = String::from("pipeline library: ");
     {
-        let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
-        if calls.is_empty() {
-            text.push_str("no call running");
-        }
-        for (i, (thread, what, name, since)) in calls.iter().enumerate() {
+        let mut count = 0usize;
+        let mut write_active = |c: &ActiveCall| {
+            let label = c.label.as_deref().unwrap_or("");
             let _ = write!(
                 text,
-                "{}{what} of {name} running for {:.1} ms on thread {thread}",
-                if i == 0 { "" } else { ", " },
-                now.saturating_sub(*since) as f64 / 1000.0
+                "{}{} of {} {} running for {:.1} ms on thread {}",
+                if count == 0 { "" } else { ", " },
+                c.what,
+                c.name.as_str(),
+                label,
+                now.saturating_sub(c.since) as f64 / 1000.0,
+                c.thread
             );
+            count += 1;
+        };
+        for slot in &CALL_SLOTS_TABLE {
+            if !slot.in_use.load(Ordering::Acquire) {
+                continue;
+            }
+            let entry = slot.entry.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = entry.as_ref() {
+                write_active(c);
+            }
+        }
+        let overflow = CALL_OVERFLOW.lock().unwrap_or_else(|e| e.into_inner());
+        for c in overflow.iter() {
+            write_active(c);
+        }
+        if count == 0 {
+            text.push_str("no call running");
         }
     }
-    let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
-    if at == 0 {
+    let guard = LIBRARY.try_read().ok();
+    let Some(lib) = guard.as_ref().and_then(|g| g.as_ref()) else {
+        text.push_str("; its file is not mapped (library closed or idle-torn-down)");
+        return text;
+    };
+    let Some(Blob::Mapped(mapped_file)) = lib._blob.as_ref() else {
         text.push_str("; its file is not mapped");
         return text;
-    }
+    };
+    let len = mapped_file.len;
     let ago = |ms: u64| crate::host::now_ms().saturating_sub(ms) as f64 / 1000.0;
     let _ = write!(
         text,
@@ -335,8 +608,7 @@ pub(crate) fn removal_note() -> String {
     }
     // Within two seconds: pages not in memory come from the disk.
     let started = std::time::Instant::now();
-    // SAFETY: the view lives as long as the library, which is never dropped.
-    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+    let bytes = mapped_file.bytes();
     let (mut zero, mut looked, mut first) = (0u64, 0u64, None);
     for (n, page) in bytes.chunks(4096).enumerate() {
         if n % 4096 == 0 && started.elapsed() > std::time::Duration::from_secs(2) {
@@ -357,55 +629,158 @@ pub(crate) fn removal_note() -> String {
     text
 }
 
-/// Lets the mapped library file's pages go from the process's memory once
-/// no pipeline has been loaded for ten seconds. The host reads nearly the
-/// whole file while the early pipelines load (run 65: all 1,490 MB of it
-/// were in the process's memory a minute in, and 1,300 MB still at the
-/// end, on a PC with 2 GB free); after that it reads the file again only
-/// when a new pipeline loads. Pages let go stay in Windows' file cache
-/// while nothing else wants the memory, and come back on the next read.
-/// Called once a second by the sweep; does its work on a thread of its own
-/// (hundreds of thousands of pages), once after each burst of loads.
-/// `VICTORY_LIBRARY_TRIM=0`: the pages stay until Windows takes them.
+/// Minimum mapped library file size (64 MiB) before [`trim`] releases working-set
+/// pages via `VirtualUnlock` (skipping small files avoids pointless disk fault thrash).
+const TRIM_MIN_BYTES: usize = 64 << 20;
+
+fn trim_eligible(len: usize) -> bool {
+    len >= TRIM_MIN_BYTES
+}
+
+/// Idle duration (ms) after the last load/store before [`trim`] flushes delta
+/// additions and tears down `ID3D12PipelineLibrary1` + its mapped file
+/// (`VICTORY_LIBRARY_TEARDOWN_MS`, default 30 s; `0` disables teardown).
+fn teardown_idle_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_LIBRARY_TEARDOWN_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(30_000)
+    })
+}
+
+static LAST_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
+static TEARING_DOWN: AtomicBool = AtomicBool::new(false);
+
+fn note_activity() {
+    LAST_ACTIVITY_MS.store(crate::host::now_ms(), Ordering::Relaxed);
+}
+
+fn teardown_eligible(now_ms: u64, last_activity_ms: u64, idle_ms: u64) -> bool {
+    idle_ms > 0 && last_activity_ms > 0 && now_ms.saturating_sub(last_activity_ms) >= idle_ms
+}
+
+/// Lets the mapped library file's pages go from memory when idle (`>= 64 MiB`),
+/// and tears down the entire `ID3D12PipelineLibrary1` + mapping cleanly once
+/// pipeline activity has been idle for `VICTORY_LIBRARY_TEARDOWN_MS` (30 s).
+/// Reopens automatically on demand if a later draw loads/stores a pipeline.
 pub(crate) fn trim() {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static TRIM_ON: OnceLock<bool> = OnceLock::new();
+    let now = crate::host::now_ms();
+    let idle_ms = teardown_idle_ms();
+    let last = LAST_ACTIVITY_MS.load(Ordering::Relaxed);
+    // 1. Idle teardown: flush any unsaved delta, then drop COM library BEFORE
+    //    unmapping `Mapped` / closing `_file` (Spec-Trap #9, runs 72/73/82).
+    if teardown_eligible(now, last, idle_ms)
+        && LIBRARY.try_read().is_ok_and(|g| g.is_some())
+        && !TEARING_DOWN.swap(true, Ordering::AcqRel)
+    {
+        let spawned = std::thread::Builder::new()
+            .name("victory-library-teardown".into())
+            .spawn(move || {
+                struct Reset;
+                impl Drop for Reset {
+                    fn drop(&mut self) {
+                        TEARING_DOWN.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = Reset;
+                if has_added() || USED_CHANGED.load(Ordering::Relaxed) {
+                    save(true);
+                }
+                let old = {
+                    let mut guard = LIBRARY.write().unwrap_or_else(|e| e.into_inner());
+                    let now = crate::host::now_ms();
+                    let last = LAST_ACTIVITY_MS.load(Ordering::Relaxed);
+                    let still_idle = teardown_eligible(now, last, idle_ms)
+                        && guard.as_ref().is_some_and(|l| l.added.load(Ordering::Relaxed) == 0);
+                    if !still_idle {
+                        return;
+                    }
+                    VIEW[0].store(0, Ordering::Release);
+                    VIEW[1].store(0, Ordering::Release);
+                    BLOB.store(0, Ordering::Release);
+                    TRIMMED.store(false, Ordering::Release);
+                    guard.take()
+                };
+                if let Some(old) = old {
+                    // Explicit `Library::drop` guarantees `ID3D12PipelineLibrary1`
+                    // is released strictly before `_blob` (`Mapped` + `_file`).
+                    drop(old);
+                    crate::host::trail(|| "pipeline library: torn down after idle period".to_owned());
+                }
+            });
+        if spawned.is_err() {
+            TEARING_DOWN.store(false, Ordering::Release);
+        }
+        return;
+    }
+
+    // 2. Working-set trim via `VirtualUnlock` while library is still active (>= 64 MiB only).
     let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
     if at == 0
+        || !trim_eligible(len)
         || TRIMMED.load(Ordering::Relaxed)
-        || !*ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_TRIM").is_none_or(|v| v != "0"))
+        || !*TRIM_ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_TRIM").is_none_or(|v| v != "0"))
     {
         return;
     }
     let quiet_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-    if crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet_ms
+    if now < LOADED_AT.load(Ordering::Relaxed) + quiet_ms
         || TRIMMED.swap(true, Ordering::Relaxed)
     {
         return;
     }
     let work = move || {
-        // SAFETY: the view lives as long as the library, which is never
-        // dropped. Unlocking pages that are not locked fails, as expected,
-        // and takes them out of the working set: the documented way to let
-        // pages of a mapped file go.
-        unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
-        TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+        // Hold `LIBRARY.read()` so idle teardown cannot unmap the view while
+        // `VirtualUnlock` is inspecting it.
+        let guard = LIBRARY.read().unwrap_or_else(|e| e.into_inner());
+        let Some(Blob::Mapped(file)) = guard.as_ref().and_then(|l| l._blob.as_ref()) else {
+            return;
+        };
+        let (view_at, view_len) = (file.at.Value, file.len);
+        if !trim_eligible(view_len) {
+            return;
+        }
+        // SAFETY: `guard` keeps the `Mapped` view alive for the duration of `VirtualUnlock`.
+        unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(view_at, view_len) };
+        TRIMMED_BYTES.fetch_add(view_len as u64, Ordering::Relaxed);
         TRIMMED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-        crate::host::trail(|| format!("pipeline library: the mapped file's pages let go from memory ({len} bytes)"));
+        crate::host::trail(|| format!("pipeline library: the mapped file's pages let go from memory ({view_len} bytes)"));
     };
     if std::thread::Builder::new().name("victory-library-trim".into()).spawn(work).is_err() {
         TRIMMED.store(false, Ordering::Relaxed);
     }
 }
 
+/// Structurally enforces Spec-Trap #9 (runs 72/73/82): `library` is declared
+/// FIRST and explicitly dropped BEFORE `_blob` (`Mapped` + `_file`) in `Drop`.
 struct Library {
-    library: ID3D12PipelineLibrary1,
-    /// The blob the library was made from: it must outlive the library.
-    _blob: Blob,
+    library: Option<ID3D12PipelineLibrary1>,
+    /// The blob the library was made from: it must outlive `library`.
+    _blob: Option<Blob>,
     /// Pipelines stored since the last save.
     added: AtomicU64,
     /// Stores share it and a save takes it alone: the size the library
     /// asks for must still be its size when it is written out.
     saving: RwLock<()>,
+}
+
+impl Library {
+    fn com(&self) -> &ID3D12PipelineLibrary1 {
+        self.library.as_ref().expect("library COM object alive until Drop")
+    }
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        // CRITICAL SAFETY INVARIANT (Spec-Trap #9, runs 72/73/82):
+        // ALWAYS release `ID3D12PipelineLibrary1` BEFORE unmapping `Mapped`
+        // (`UnmapViewOfFile`) or closing `Mapped._file`.
+        drop(self.library.take());
+        drop(self._blob.take());
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the library synchronises
@@ -417,105 +792,24 @@ unsafe impl Sync for Library {}
 
 /// Held by a load of the pipeline named `name`: loads of the same name
 /// wait for each other (the host's one exception to the library's thread
-/// safety: such a load may change that pipeline's entry). Names share 64
+/// safety: such a load may change that pipeline's entry). Names share 128
 /// locks, so two different names seldom wait.
 fn same_name(name: &str) -> MutexGuard<'static, ()> {
-    static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
-    let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
-    LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
+    static LOADING: [Mutex<()>; 128] = [const { Mutex::new(()) }; 128];
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in name.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    LOADING[(h as usize) & 127].lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Locking mode for `ID3D12PipelineLibrary1` calls (`VICTORY_LIBRARY_LOCK`):
-/// - `0`: no global lock (parallel loads & stores; `same_name` still guards identical names).
-/// - `store`: parallel `LoadPipeline` across all worker threads, serialised `StorePipeline` &
-///   `Serialize` (eliminates the 45-54 s single-threaded warm-cache load stall on AMD RDNA4
-///   while keeping driver library writes race-free).
-/// - `1` (or unset): serialise every library call (most conservative).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LockMode {
-    None,
-    StoreOnly,
-    All,
-}
-
-fn lock_mode() -> LockMode {
-    static MODE: OnceLock<LockMode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_LIBRARY_LOCK").ok().as_deref() {
-        Some("0") => LockMode::None,
-        Some("store") => LockMode::StoreOnly,
-        _ => LockMode::All,
-    })
-}
-
-/// Held by `LoadPipeline` only when `VICTORY_LIBRARY_LOCK=1` (unset/all),
-/// and by `StorePipeline`/`Serialize` whenever `VICTORY_LIBRARY_LOCK!=0`.
-fn one_call(is_store: bool) -> Option<MutexGuard<'static, ()>> {
+/// With `VICTORY_LIBRARY_LOCK=1`: held by every library call, as before.
+fn one_call() -> Option<MutexGuard<'static, ()>> {
+    static ON: OnceLock<bool> = OnceLock::new();
     static CALLING: Mutex<()> = Mutex::new(());
-    let lock = match lock_mode() {
-        LockMode::None => false,
-        LockMode::StoreOnly => is_store,
-        LockMode::All => true,
-    };
-    lock.then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
-}
-
-unsafe extern "C" {
-    fn victory_seh_call(
-        thunk: unsafe extern "C" fn(*mut std::ffi::c_void) -> i32,
-        ctx: *mut std::ffi::c_void,
-        out_code: *mut u32,
-    ) -> i32;
-}
-
-/// Runs a host D3D12 / driver compiler call inside a Win32 SEH `__try` frame so
-/// a null-deref inside `amdxc64.dll` degrades cleanly into `E_FAIL` instead of
-/// terminating the process.
-pub(crate) fn seh_d3d<T, F>(op: F) -> windows::core::Result<T>
-where
-    F: FnOnce() -> windows::core::Result<T>,
-{
-    struct Call<F, T> {
-        op: Option<F>,
-        out: Option<windows::core::Result<T>>,
-    }
-    unsafe extern "C" fn run<F, T>(ctx: *mut std::ffi::c_void) -> i32
-    where
-        F: FnOnce() -> windows::core::Result<T>,
-    {
-        let c = unsafe { &mut *ctx.cast::<Call<F, T>>() };
-        if let Some(op) = c.op.take() {
-            c.out = Some(op());
-        }
-        0
-    }
-    let mut state = Call {
-        op: Some(op),
-        out: None,
-    };
-    let mut code = 0u32;
-    let rc = unsafe {
-        victory_seh_call(
-            run::<F, T>,
-            std::ptr::from_mut(&mut state).cast(),
-            &mut code,
-        )
-    };
-    if rc != 0 || code != 0 {
-        let label = LABEL.with(|l| l.borrow().clone());
-        tracing::warn!(
-            exception = format_args!("{code:#010x}"),
-            %label,
-            "driver hardware exception caught during pipeline call; skipping pipeline"
-        );
-        return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
-            0x8000_4005u32 as i32,
-        )));
-    }
-    state.out.unwrap_or_else(|| {
-        Err(windows::core::Error::from_hresult(windows::core::HRESULT(
-            0x8000_4005u32 as i32,
-        )))
-    })
+    ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_LOCK").is_some_and(|v| v == "1"))
+        .then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 const LIBRARY_FILE: &str = "host-pipelines.bin";
@@ -527,60 +821,116 @@ const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
-fn library() -> Option<&'static Library> {
-    static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
-    LIBRARY
-        .get_or_init(|| {
-            let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
-            let library = open(&device, blob);
-            if library.is_none() {
+static LIBRARY: RwLock<Option<Library>> = RwLock::new(None);
+static LIBRARY_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+
+/// Acquires a read guard holding an open `Library`, reopening lazily if it was
+/// not yet opened or was torn down while idle.
+fn library_read() -> Option<std::sync::RwLockReadGuard<'static, Option<Library>>> {
+    if LIBRARY_UNAVAILABLE.load(Ordering::Relaxed) {
+        return None;
+    }
+    {
+        let guard = LIBRARY.read().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            return Some(guard);
+        }
+    }
+    {
+        let mut guard = LIBRARY.write().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            let Some(host) = crate::host::host() else {
+                LIBRARY_UNAVAILABLE.store(true, Ordering::Relaxed);
+                return None;
+            };
+            let Ok(device) = host.device.cast::<ID3D12Device1>() else {
+                LIBRARY_UNAVAILABLE.store(true, Ordering::Relaxed);
+                return None;
+            };
+            let key = LIBRARY_KEY.get_or_init(|| LibraryKey::from_device(&host.device));
+            let (blob, source_path) = match folder() {
+                Some(dir) => Blob::of_key(&dir, key),
+                None => (Blob::None, None),
+            };
+            let opened = open_with_path(&device, blob, source_path);
+            if opened.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
+                LIBRARY_UNAVAILABLE.store(true, Ordering::Relaxed);
+                return None;
             }
-            library
-        })
-        .as_ref()
+            *guard = opened;
+            note_activity();
+        }
+    }
+    let guard = LIBRARY.read().unwrap_or_else(|e| e.into_inner());
+    guard.is_some().then_some(guard)
 }
 
 /// The library in `blob`, or an empty one if the host rejects the blob (an
-/// adapter or driver change, damage).
+/// adapter or driver change, internal error, or corruption).
+#[cfg(test)]
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
+    open_with_path(device, blob, None)
+}
+
+fn open_with_path(
+    device: &ID3D12Device1,
+    blob: Blob,
+    source_path: Option<PathBuf>,
+) -> Option<Library> {
     let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
         // SAFETY: the bytes outlive the library (kept beside it).
-        seh_d3d(|| unsafe {
+        unsafe {
             device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
-        })
+        }
     };
     if !blob.bytes().is_empty() {
         match make(blob.bytes()) {
             Ok(library) => {
                 let bytes = blob.bytes().len();
                 BLOB.store(bytes as u64, Ordering::Relaxed);
-                tracing::info!(bytes, mapped = matches!(blob, Blob::Mapped(_)), "host pipeline library loaded");
+                tracing::info!(
+                    bytes,
+                    mapped = matches!(blob, Blob::Mapped(_)),
+                    path = ?source_path,
+                    "host pipeline library loaded"
+                );
                 if let Blob::Mapped(file) = &blob {
                     VIEW[1].store(file.len, Ordering::Relaxed);
                     VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
                     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
                 }
                 return Some(Library {
-                    library,
-                    _blob: blob,
+                    library: Some(library),
+                    _blob: Some(blob),
                     added: AtomicU64::new(0),
                     saving: RwLock::new(()),
                 });
             }
-            Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
+            Err(e) => {
+                let hr = e.code().0;
+                tracing::warn!(
+                    reason = library_rejection_reason(hr),
+                    hr = format_args!("{:#010x}", hr as u32),
+                    error = %e,
+                    path = ?source_path,
+                    "host pipeline library rejected; rebuilding empty library"
+                );
+            }
         }
     } else {
         tracing::info!("no host pipeline library yet; starting an empty one");
     }
-    // The rejected bytes are let go (a mapped file is unmapped) before the
-    // empty library is made: nothing reads them any more.
+    // The rejected bytes are let go (unmapping the view and closing its file
+    // handle) BEFORE removing a corrupt/stale file or creating an empty library.
     drop(blob);
+    if let Some(path) = source_path {
+        let _ = std::fs::remove_file(&path);
+    }
     let library = make(&[]).ok()?;
     Some(Library {
-        library,
-        _blob: Blob::None,
+        library: Some(library),
+        _blob: Some(Blob::None),
         added: AtomicU64::new(0),
         saving: RwLock::new(()),
     })
@@ -597,6 +947,35 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     h.finalize().to_hex()[..32].to_owned()
 }
 
+/// Stack-allocated UTF-16 NUL-terminated pipeline name for ASCII names < 64 bytes
+/// (all 32-char hex pipeline keys), falling back to `HSTRING` otherwise.
+enum WideName {
+    Stack([u16; 64]),
+    Heap(HSTRING),
+}
+
+impl WideName {
+    fn new(name: &str) -> Self {
+        let bytes = name.as_bytes();
+        if bytes.len() < 64 && bytes.is_ascii() {
+            let mut buf = [0u16; 64];
+            for (dst, &b) in buf.iter_mut().zip(bytes) {
+                *dst = u16::from(b);
+            }
+            Self::Stack(buf)
+        } else {
+            Self::Heap(HSTRING::from(name))
+        }
+    }
+
+    fn as_pcwstr(&self) -> PCWSTR {
+        match self {
+            Self::Stack(buf) => PCWSTR(buf.as_ptr()),
+            Self::Heap(s) => PCWSTR(s.as_ptr()),
+        }
+    }
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
@@ -604,17 +983,23 @@ pub(crate) fn pipeline(
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    let wide = HSTRING::from(name);
-    let Some(library) = library() else {
+    if STATIC_SAMPLERS.get() {
         MADE.fetch_add(1, Ordering::Relaxed);
-        return seh_d3d(create);
-    };
+        return create();
+    }
+    let wide = WideName::new(name);
     let began = std::time::Instant::now();
     let loaded = {
-        let _all = one_call(false);
+        let Some(guard) = library_read() else {
+            MADE.fetch_add(1, Ordering::Relaxed);
+            return create();
+        };
+        let lib = guard.as_ref().expect("library_read guarantees Some");
+        note_activity();
+        let _all = one_call();
         let _one = same_name(name);
         let _call = call("load", name);
-        seh_d3d(|| load(&library.library, PCWSTR(wide.as_ptr())))
+        load(lib.com(), wide.as_pcwstr())
     };
     // The load read the library's file (see `trim`).
     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
@@ -623,102 +1008,195 @@ pub(crate) fn pipeline(
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
             crate::host::trail(|| {
-                let label = LABEL.with(|l| l.borrow().clone());
-                format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
+                LABEL.with(|l| {
+                    let label = l.borrow();
+                    let label = label.as_deref().unwrap_or("");
+                    format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
+                })
             });
             return Ok(pso);
         }
         Err(e) => e,
     };
-    // Compiled outside any lock: compiles take up to seconds.
+    let fatal_load_error = is_fatal_library_error(refused.code().0);
+    if fatal_load_error {
+        static WARNED: AtomicU64 = AtomicU64::new(0);
+        if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(
+                reason = library_rejection_reason(refused.code().0),
+                error = %refused,
+                "pipeline library load hit driver/library error; compiling fresh PSO"
+            );
+        }
+    }
+    // Compiled outside any library lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
-        seh_d3d(create)?
+        create()?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {
-        let label = LABEL.with(|l| l.borrow().clone());
-        format!(
-            "pipeline library: made {label} in {:.1} ms (the library did not load it: {refused})",
-            began.elapsed().as_secs_f64() * 1e3
-        )
+        LABEL.with(|l| {
+            let label = l.borrow();
+            let label = label.as_deref().unwrap_or("");
+            format!(
+                "pipeline library: made {label} in {:.1} ms (the library did not load it: {refused})",
+                began.elapsed().as_secs_f64() * 1e3
+            )
+        })
     });
-    let _all = one_call(true);
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-    let _call = call("store", name);
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if seh_d3d(|| unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }).is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    if !fatal_load_error
+        && let Some(guard) = library_read()
+        && let Some(lib) = guard.as_ref()
+    {
+        note_activity();
+        let _all = one_call();
+        let _stores = lib.saving.read().unwrap_or_else(|e| e.into_inner());
+        let _call = call("store", name);
+        // SAFETY: a live pipeline; a name already stored (a description that
+        // differs) is refused, which leaves the library as it was.
+        if unsafe { lib.com().StorePipeline(wide.as_pcwstr(), &pso) }.is_ok() {
+            lib.added.fetch_add(1, Ordering::Relaxed);
+        }
     }
     Ok(pso)
 }
 
+/// Whether new compiled pipelines have been stored in the library since the
+/// last save (never reopens a torn-down library).
+pub(crate) fn has_added() -> bool {
+    LIBRARY
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|l| l.added.load(Ordering::Relaxed) > 0)
+}
+
 /// Writes the library and the early list if pipelines were added since the
-/// last save and `SAVE_EVERY` has passed (or `now`).
+/// last save and `SAVE_EVERY_MS` has passed (or `now`).
 pub(crate) fn save(now: bool) {
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
-    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+    static LAST_SAVE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    static SAVING_NOW: AtomicBool = AtomicBool::new(false);
+    static SAVE_LOCK: Mutex<()> = Mutex::new(());
+    const SAVE_EVERY_MS: u64 = 20_000;
+    if !now && SAVING_NOW.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(dir) = folder() else { return };
+    if !now && !has_added() && !USED_CHANGED.load(Ordering::Relaxed) {
+        return;
+    }
+    let _save_guard = if now {
+        let guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        SAVING_NOW.store(true, Ordering::Release);
+        guard
+    } else {
+        let now_ms = crate::host::coarse_ms();
+        let last = LAST_SAVE_MS.load(Ordering::Relaxed);
+        if last != u64::MAX && now_ms.saturating_sub(last) < SAVE_EVERY_MS {
             return;
         }
-        *last = Some(std::time::Instant::now());
+        if !has_added() && !USED_CHANGED.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(guard) = SAVE_LOCK.try_lock() else {
+            return;
+        };
+        let last = LAST_SAVE_MS.load(Ordering::Relaxed);
+        if last != u64::MAX && now_ms.saturating_sub(last) < SAVE_EVERY_MS {
+            return;
+        }
+        SAVING_NOW.store(true, Ordering::Release);
+        guard
+    };
+    struct ClearSaving;
+    impl Drop for ClearSaving {
+        fn drop(&mut self) {
+            SAVING_NOW.store(false, Ordering::Release);
+        }
     }
-    if let Err(e) = std::fs::create_dir_all(dir) {
+    let _clear = ClearSaving;
+    LAST_SAVE_MS.store(crate::host::coarse_ms(), Ordering::Relaxed);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+    static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let (file_name, next_name) = active_library_names();
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{file_name}.tmp-{}-{seq}", std::process::id()));
     // The bytes of the library written to `tmp`; 0 when no pipeline was
-    // added: the library on disk is then what it was, and only the early
-    // list is written (a title pipeline first drawn with wrote all 1,352 MB
-    // of the library again: run 60's second save).
+    // added (or the library is currently torn down idle).
     let bytes = {
-        let _all = one_call(true);
-        // No store between asking the size and writing; loads go on.
-        let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
-        let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
-            return;
-        }
-        if added == 0 {
-            0
-        } else {
-            // SAFETY: a plain query.
-            let size = unsafe { library.library.GetSerializedSize() };
-            let _call = call("serialise", "the whole library");
-            if let Err(e) = serialise(&library.library, &tmp, size) {
-                tracing::warn!(error = %e, "host pipeline library not serialised");
-                let _ = std::fs::remove_file(&tmp);
+        let lib_guard = LIBRARY.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(library) = lib_guard.as_ref() {
+            let _all = one_call();
+            // No store between asking the size and writing; loads go on.
+            let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+            let added = library.added.load(Ordering::Relaxed);
+            if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
                 return;
             }
-            library.added.store(0, Ordering::Relaxed);
-            SAVED.store(size as u64, Ordering::Relaxed);
-            size
+            if added == 0 {
+                0
+            } else {
+                // SAFETY: a plain query.
+                let size = unsafe { library.com().GetSerializedSize() };
+                let _call = call("serialise", "the whole library");
+                if let Err(e) = serialise(library.com(), &tmp, size) {
+                    tracing::warn!(error = %e, "host pipeline library not serialised");
+                    let _ = std::fs::remove_file(&tmp);
+                    return;
+                }
+                library.added.store(0, Ordering::Relaxed);
+                SAVED.store(size as u64, Ordering::Relaxed);
+                size
+            }
+        } else if !USED_CHANGED.swap(false, Ordering::Relaxed) {
+            return;
+        } else {
+            0
         }
     };
-    // Through `used`: a process that asked for none yet (`victory shaders`)
+    // Through `used_set`: a process that asked for none yet (`victory shaders`)
     // must not write the earlier runs' list over with nothing.
-    let used: Vec<String> = used().iter().flatten().cloned().collect();
-    let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
+    let used: Vec<String> = used_set()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|k| {
+            let hex = super::key_hex(k);
+            super::key_hex_str(&hex).to_owned()
+        })
+        .collect();
+    let library_written = if bytes > 0 {
+        replace_library_files(&dir, &file_name, &next_name, &tmp)
+    } else {
+        Ok(())
+    };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
+        let in_place = !dir.join(&next_name).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
             REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
             REPLACED[0].fetch_add(1, Ordering::Relaxed);
         }
         crate::host::trail(|| {
             format!(
-                "pipeline library: saved {bytes} bytes, {}",
+                "pipeline library: saved {bytes} bytes ({file_name}), {}",
                 if in_place { "renamed over the library's file" } else { "left beside the library's file for the next start" }
             )
         });
     }
-    let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
+    let slow: Vec<String> = slow_map()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(key, ms)| {
+            let hex = super::key_hex(key);
+            format!("{} {ms}", super::key_hex_str(&hex))
+        })
+        .collect();
     let written = library_written
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
@@ -760,8 +1238,18 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// is open ([`holds`]; with none, only the pages in memory at that moment
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
+fn replace_library_files(
+    dir: &std::path::Path,
+    file_name: &str,
+    next_name: &str,
+    tmp: &std::path::Path,
+) -> std::io::Result<()> {
+    std::fs::rename(tmp, dir.join(file_name)).or_else(|_| std::fs::rename(tmp, dir.join(next_name)))
+}
+
+#[cfg(test)]
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+    replace_library_files(dir, LIBRARY_FILE, NEXT_FILE, tmp)
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -788,36 +1276,47 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()>
 const SLOW_FILE: &str = "slow-pipelines.txt";
 /// A pipeline that takes this long is one ([`slow`]).
 pub(crate) const SLOW_MS: u64 = 1000;
-static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+static SLOW: OnceLock<RwLock<std::collections::HashMap<[u8; 16], u64>>> = OnceLock::new();
 
-fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
-    let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
-    if slow.is_none() {
-        let listed = DIR.get().and_then(|d| std::fs::read_to_string(d.join(SLOW_FILE)).ok()).unwrap_or_default();
-        *slow = Some(
+fn slow_map() -> &'static RwLock<std::collections::HashMap<[u8; 16], u64>> {
+    SLOW.get_or_init(|| {
+        let listed = folder()
+            .and_then(|d| std::fs::read_to_string(d.join(SLOW_FILE)).ok())
+            .unwrap_or_default();
+        RwLock::new(
             listed
                 .lines()
                 .filter_map(|l| l.split_once(' '))
-                .filter_map(|(key, ms)| Some((key.to_owned(), ms.parse().ok()?)))
+                .filter_map(|(key, ms)| Some((super::parse_key_hex(key)?, ms.parse().ok()?)))
                 .collect(),
-        );
-    }
-    slow
+        )
+    })
 }
 
 /// Whether making the title pipeline with `key` took [`SLOW_MS`] in this or
 /// an earlier run.
-pub(crate) fn slow(key: &str) -> bool {
-    slow_ones().as_ref().is_some_and(|s| s.contains_key(key))
+pub(crate) fn slow(key: &[u8; 16]) -> bool {
+    slow_map()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(key)
 }
 
 /// The title pipeline with `key` took `ms` to make.
-pub(crate) fn note_time(key: &str, ms: u64) {
+pub(crate) fn note_time(key: &[u8; 16], ms: u64) {
     if ms < SLOW_MS {
         return;
     }
-    let mut slow = slow_ones();
-    let known = slow.get_or_insert_default().entry(key.to_owned()).or_insert(0);
+    if slow_map()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .is_some_and(|&known| ms <= known)
+    {
+        return;
+    }
+    let mut slow = slow_map().write().unwrap_or_else(|e| e.into_inner());
+    let known = slow.entry(*key).or_insert(0);
     if ms > *known {
         *known = ms;
         // With the next save of the early list.
@@ -826,21 +1325,21 @@ pub(crate) fn note_time(key: &str, ms: u64) {
 }
 
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
-static USED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+static USED: OnceLock<RwLock<HashSet<[u8; 16]>>> = OnceLock::new();
 static USED_CHANGED: AtomicBool = AtomicBool::new(false);
 
-fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
-    let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
-    if used.is_none() {
-        let listed = DIR
-            .get()
+fn used_set() -> &'static RwLock<HashSet<[u8; 16]>> {
+    USED.get_or_init(|| {
+        let listed = folder()
             .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
             .unwrap_or_default();
-        let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+        let set: HashSet<[u8; 16]> = listed
+            .lines()
+            .filter_map(|l| super::parse_key_hex(l.trim()))
+            .collect();
         tracing::info!(pipelines = set.len(), "title pipelines to start early");
-        *used = Some(set);
-    }
-    used
+        RwLock::new(set)
+    })
 }
 
 /// Whether the title pipeline with `key` was requested in this or an earlier run.
@@ -848,19 +1347,27 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
 /// `VICTORY_EARLY_ALL=1`: every title pipeline is started at creation,
 /// requested before or not, so that the driver's own cache holds it for
 /// later runs.
-pub(crate) fn wanted_early(key: &str) -> bool {
+pub(crate) fn wanted_early(key: &[u8; 16]) -> bool {
     static ALL: OnceLock<bool> = OnceLock::new();
     if *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1")) {
         return true;
     }
-    used().as_ref().is_some_and(|s| s.contains(key))
+    used_set()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(key)
 }
 
 /// A draw or dispatch requested the title pipeline with `key`.
-pub(crate) fn note_used(key: &str) {
-    let mut used = used();
-    let set = used.get_or_insert_with(HashSet::new);
-    if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
+pub(crate) fn note_used(key: &[u8; 16]) {
+    {
+        let used = used_set().read().unwrap_or_else(|e| e.into_inner());
+        if used.len() >= EARLY_MAX || used.contains(key) {
+            return;
+        }
+    }
+    let mut used = used_set().write().unwrap_or_else(|e| e.into_inner());
+    if used.len() < EARLY_MAX && used.insert(*key) {
         USED_CHANGED.store(true, Ordering::Relaxed);
     }
 }
@@ -888,8 +1395,8 @@ mod tests {
         };
         let library = open(&device, Blob::Held(b"not a pipeline library".repeat(16))).expect("an empty library");
         // SAFETY: a plain query on a live library.
-        assert!(unsafe { library.library.GetSerializedSize() } > 0);
-        assert!(matches!(library._blob, Blob::None));
+        assert!(unsafe { library.com().GetSerializedSize() } > 0);
+        assert!(matches!(library._blob, Some(Blob::None)));
     }
 
     /// A mapped file reads as the file's bytes, a file written through a
@@ -1015,5 +1522,210 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn wide_name_matches_hstring_for_ascii_long_and_non_ascii() {
+        let cases: [(&str, bool); 6] = [
+            ("", true),
+            ("0123456789abcdef0123456789abcdef", true),
+            (&"a".repeat(63), true),
+            (&"b".repeat(64), false),
+            (&"c".repeat(100), false),
+            ("pîpeline-λ-🔥", false),
+        ];
+        for (input, expect_stack) in cases {
+            let wide = WideName::new(input);
+            assert_eq!(
+                matches!(wide, WideName::Stack(_)),
+                expect_stack,
+                "unexpected storage variant for {input:?}"
+            );
+            let hstr = HSTRING::from(input);
+            let wide_ptr = wide.as_pcwstr();
+            let expected_ptr = PCWSTR(hstr.as_ptr());
+            // SAFETY: both pointers are NUL-terminated UTF-16 strings.
+            let got = unsafe { wide_ptr.as_wide() };
+            let expected = unsafe { expected_ptr.as_wide() };
+            assert_eq!(got, expected, "UTF-16 mismatch for {input:?}");
+        }
+    }
+
+    #[test]
+    fn active_call_tracker_reports_and_clears() {
+        label("[vertex aabbccdd]".to_owned());
+        let guard = call("load", "deadbeef01234567deadbeef01234567");
+        let note = removal_note();
+        assert!(
+            note.contains("load of deadbeef01234567deadbeef01234567 [vertex aabbccdd] running for "),
+            "missing active call in note: {note}"
+        );
+        drop(guard);
+        let note_after = removal_note();
+        assert!(
+            !note_after.contains("deadbeef01234567deadbeef01234567"),
+            "dropped call still present in note: {note_after}"
+        );
+    }
+
+    #[test]
+    fn trim_skips_small_pipeline_libraries_below_64_mib() {
+        assert!(!trim_eligible(0));
+        assert!(!trim_eligible(983 << 10));
+        assert!(!trim_eligible((64 << 20) - 1));
+        assert!(trim_eligible(64 << 20));
+        assert!(trim_eligible(256 << 20));
+    }
+
+    #[test]
+    fn teardown_eligibility_respects_idle_window_and_zero_disable() {
+        assert!(!teardown_eligible(100_000, 10_000, 0));
+        assert!(!teardown_eligible(100_000, 0, 30_000));
+        assert!(!teardown_eligible(39_999, 10_000, 30_000));
+        assert!(teardown_eligible(40_000, 10_000, 30_000));
+        assert!(teardown_eligible(100_000, 10_000, 30_000));
+    }
+
+    /// Spec-Trap #9 (runs 72/73/82): verify `Library` drops its COM object
+    /// BEFORE unmapping `Mapped` and closing `_file`, and that a mapped
+    /// `Library` can be dropped and reopened cleanly.
+    #[test]
+    fn library_drop_order_releases_com_before_unmapping_and_closing_file() {
+        let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        struct Probe {
+            tag: &'static str,
+            log: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.log.lock().unwrap().push(self.tag);
+            }
+        }
+        struct FakeMapped {
+            unmap_log: Arc<Mutex<Vec<&'static str>>>,
+            _file: Probe,
+        }
+        impl Drop for FakeMapped {
+            fn drop(&mut self) {
+                self.unmap_log.lock().unwrap().push("unmap_view");
+            }
+        }
+        struct FakeLibrary {
+            com: Option<Probe>,
+            blob: Option<FakeMapped>,
+        }
+        impl Drop for FakeLibrary {
+            fn drop(&mut self) {
+                drop(self.com.take());
+                drop(self.blob.take());
+            }
+        }
+        let lib = FakeLibrary {
+            com: Some(Probe { tag: "drop_com", log: log.clone() }),
+            blob: Some(FakeMapped {
+                unmap_log: log.clone(),
+                _file: Probe { tag: "close_file", log: log.clone() },
+            }),
+        };
+        drop(lib);
+        assert_eq!(*log.lock().unwrap(), vec!["drop_com", "unmap_view", "close_file"]);
+
+        // Also exercise real `Library` drop with a mapped file if a host GPU is present.
+        if let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) {
+            let dir = tempfile::tempdir().unwrap();
+            let empty = open(&device, Blob::None).expect("empty library");
+            // SAFETY: plain query.
+            let size = unsafe { empty.com().GetSerializedSize() };
+            let path = dir.path().join(LIBRARY_FILE);
+            serialise(empty.com(), &path, size).expect("serialise");
+            drop(empty);
+
+            let mapped_lib = open(&device, Blob::of(dir.path())).expect("mapped library");
+            assert!(matches!(mapped_lib._blob, Some(Blob::Mapped(_))));
+            drop(mapped_lib);
+            // File handle closed cleanly after unmap -> file can be removed immediately.
+            std::fs::remove_file(&path).expect("library file unlocked after clean Library drop");
+        }
+    }
+
+    #[test]
+    fn library_key_changes_with_adapter_driver_and_translator() {
+        let base = LibraryKey {
+            vendor_id: 0x1002,
+            device_id: 0x7550,
+            subsys_id: 0x1234,
+            revision: 1,
+            luid_low: 0x1111,
+            luid_high: 0,
+            driver_version: 0x001f_0000_0001_0000,
+            translator: "translator-v1",
+        };
+        let same_other_boot = LibraryKey {
+            luid_low: 0x9999,
+            luid_high: 2,
+            ..base.clone()
+        };
+        assert_eq!(base.cache_tag(), same_other_boot.cache_tag());
+        assert_eq!(base.file_name(), same_other_boot.file_name());
+
+        let diff_vendor = LibraryKey { vendor_id: 0x10de, ..base.clone() };
+        let diff_device = LibraryKey { device_id: 0x7551, ..base.clone() };
+        let diff_driver = LibraryKey { driver_version: base.driver_version + 1, ..base.clone() };
+        let diff_translator = LibraryKey { translator: "translator-v2", ..base.clone() };
+        assert_ne!(base.cache_tag(), diff_vendor.cache_tag());
+        assert_ne!(base.cache_tag(), diff_device.cache_tag());
+        assert_ne!(base.cache_tag(), diff_driver.cache_tag());
+        assert_ne!(base.cache_tag(), diff_translator.cache_tag());
+
+        // When PCI IDs are unavailable (0/0), LUID distinguishes adapters.
+        let luid_a = LibraryKey { vendor_id: 0, device_id: 0, luid_low: 1, ..base.clone() };
+        let luid_b = LibraryKey { vendor_id: 0, device_id: 0, luid_low: 2, ..base };
+        assert_ne!(luid_a.cache_tag(), luid_b.cache_tag());
+
+        // Verify error classification for documented D3D12/DXGI mismatch codes.
+        assert!(is_fatal_library_error(D3D12_ERROR_ADAPTER_NOT_FOUND));
+        assert!(is_fatal_library_error(D3D12_ERROR_DRIVER_VERSION_MISMATCH));
+        assert!(is_fatal_library_error(DXGI_ERROR_DRIVER_INTERNAL_ERROR));
+        assert!(!is_fatal_library_error(E_INVALIDARG_HR));
+    }
+
+    #[test]
+    fn corrupted_keyed_library_file_is_removed_and_rebuilt_cleanly() {
+        let Some(device) = crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let key = LibraryKey {
+            vendor_id: 0x1002,
+            device_id: 0x7550,
+            subsys_id: 0,
+            revision: 0,
+            luid_low: 1,
+            luid_high: 0,
+            driver_version: 42,
+            translator: "test-corrupt",
+        };
+        let bad_path = dir.path().join(key.file_name());
+        std::fs::write(&bad_path, b"corrupted pipeline library payload!!".repeat(64)).unwrap();
+        let (blob, source_path) = Blob::of_key(dir.path(), &key);
+        assert_eq!(source_path.as_deref(), Some(bad_path.as_path()));
+        let rebuilt = open_with_path(&device, blob, source_path).expect("rebuilt empty library");
+        assert!(matches!(rebuilt._blob, Some(Blob::None)));
+        assert!(!bad_path.exists(), "rejected corrupt library file must be removed");
+    }
+
+    #[test]
+    fn static_samplers_guard_restores_thread_state() {
+        assert!(!STATIC_SAMPLERS.get());
+        {
+            let _outer = with_static_samplers(true);
+            assert_eq!(STATIC_SAMPLERS.get(), !static_samplers_kept());
+            {
+                let _inner = with_static_samplers(false);
+                assert!(!STATIC_SAMPLERS.get());
+            }
+            assert_eq!(STATIC_SAMPLERS.get(), !static_samplers_kept());
+        }
+        assert!(!STATIC_SAMPLERS.get());
     }
 }

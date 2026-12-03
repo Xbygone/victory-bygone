@@ -45,22 +45,32 @@ std::arch::global_asm!(
     ".globl victory_safe_put_failed",
     // rcx destination, rdx what was there, r8 what is to be there, r9 blocks
     // of eight dwords: stores the dwords in which the two differ, and no
-    // other byte. eax: whether all could be stored.
+    // other byte. Uses caller shadow space [rsp + 8 .. rsp + 40) with scalar
+    // tzcnt/blsr stores for partial blocks (avoiding microcoded vpmaskmovd).
+    // eax: whether all could be stored.
     "victory_safe_put:",
     "test r9, r9",
     "jz 4f",
-    "vpcmpeqd ymm3, ymm3, ymm3",
     "2:",
     "vmovdqu ymm1, ymmword ptr [r8]",
     "vpcmpeqd ymm2, ymm1, ymmword ptr [rdx]",
     "vmovmskps eax, ymm2",
+    "xor eax, 255",
+    "jz 3f",
     "cmp eax, 255",
-    "je 3f",
-    "vpxor ymm2, ymm2, ymm3",
+    "je 5f",
+    "vmovdqu ymmword ptr [rsp + 8], ymm1",
+    "6:",
+    "tzcnt r10d, eax",
+    "mov r11d, dword ptr [rsp + 8 + r10 * 4]",
     "victory_safe_put_at:",
-    "vpmaskmovd ymmword ptr [rcx], ymm2, ymm1",
+    "mov dword ptr [rcx + r10 * 4], r11d",
+    "blsr eax, eax",
+    "jnz 6b",
+    "jmp 3f",
+    "5:",
+    "vmovdqu ymmword ptr [rcx], ymm1",
     "victory_safe_put_after:",
-    "nop",
     "3:",
     "add rcx, 32",
     "add rdx, 32",
@@ -80,19 +90,19 @@ std::arch::global_asm!(
     ".globl victory_safe_merge_after",
     ".globl victory_safe_merge_failed",
     // rcx title memory, rdx what the card holds, r8 what it held when last
-    // looked at, r9 blocks of 32 bytes, fifth where the two counts go. Where
-    // a byte of the second differs from the third, it goes into title memory
-    // (as whole dwords, and only dwords that then differ from what is there)
-    // and into the third; each block of title memory is read just before it
-    // is written. rax: the blocks left when a page of title memory could not
-    // be read or written (0: all done). The counts: blocks in which the
-    // second and third differed, dwords stored in title memory.
+    // looked at, r9 blocks of 32 bytes, fifth ([rsp + 40]) where the two
+    // counts go. Where a byte of the second differs from the third, it goes
+    // into title memory (as whole aligned dwords, and only dwords that then
+    // differ from what is there) and into the third; each block of title
+    // memory is read just before it is written. Partial blocks use a tight
+    // scalar tzcnt/blsr loop over the 8-bit dword mask via caller shadow space
+    // [rsp + 8 .. rsp + 40) so rsp/r9/r10/r11 stay exact across any SEH fault.
+    // rax: blocks left on fault (0: all done). Counts: changed blocks, dwords stored.
     "victory_safe_merge:",
     "xor r10d, r10d",
     "xor r11d, r11d",
     "test r9, r9",
     "jz 6f",
-    "vpcmpeqd ymm5, ymm5, ymm5",
     "2:",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vpcmpeqb ymm1, ymm0, ymmword ptr [r8]",
@@ -108,15 +118,23 @@ std::arch::global_asm!(
     "jz 4f",
     "cmp eax, 255",
     "je 3f",
-    "vpxor ymm4, ymm4, ymm5",
-    "vpmaskmovd ymmword ptr [rcx], ymm4, ymm3",
-    "jmp 7f",
+    "vmovdqu ymmword ptr [rsp + 8], ymm3",
+    "vmovq xmm4, rdx",
+    "vmovq xmm5, r8",
+    "8:",
+    "tzcnt edx, eax",
+    "mov r8d, dword ptr [rsp + 8 + rdx * 4]",
+    "mov dword ptr [rcx + rdx * 4], r8d",
+    "inc r11",
+    "blsr eax, eax",
+    "jnz 8b",
+    "vmovq rdx, xmm4",
+    "vmovq r8, xmm5",
+    "jmp 4f",
     "3:",
     "vmovdqu ymmword ptr [rcx], ymm3",
     "victory_safe_merge_after:",
-    "7:",
-    "popcnt eax, eax",
-    "add r11, rax",
+    "add r11, 8",
     "4:",
     "inc r10",
     "vmovdqu ymmword ptr [r8], ymm0",
@@ -134,6 +152,76 @@ std::arch::global_asm!(
     "mov qword ptr [rax + 8], r11",
     "mov rax, r9",
     "ret",
+    ".globl victory_safe_changed",
+    ".globl victory_safe_changed_at",
+    ".globl victory_safe_changed_after",
+    ".globl victory_safe_changed_failed",
+    // rcx title memory, rdx records last seen (32 bytes each), r8 record
+    // count, r9 bitmap of changed records (bit n: record n). Reads each
+    // record of title memory once, compares it with the one last seen, and
+    // if it differs stores the new one over it and sets its bit. eax: 1 if
+    // every record was read, 0 if a page of title memory faulted (the
+    // records before it are done).
+    "victory_safe_changed:",
+    "xor r10d, r10d",
+    "test r8, r8",
+    "jz 3f",
+    "2:",
+    "victory_safe_changed_at:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "victory_safe_changed_after:",
+    "vpcmpeqb ymm1, ymm0, ymmword ptr [rdx]",
+    "vpmovmskb eax, ymm1",
+    "cmp eax, -1",
+    "je 4f",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "bts qword ptr [r9], r10",
+    "4:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "inc r10",
+    "cmp r10, r8",
+    "jb 2b",
+    "3:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    "victory_safe_changed_failed:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    ".globl victory_safe_probe_readable",
+    ".globl victory_safe_probe_at",
+    ".globl victory_safe_probe_after",
+    ".globl victory_safe_probe_failed",
+    // rcx address, rdx length in bytes, r8 stride (>= 1); eax: 1 if every
+    // stride-spaced probe byte and the final byte were readable, 0 on fault.
+    // Leaf using only volatile registers so stack unwinding works with zero
+    // prologue or epilogue.
+    "victory_safe_probe_readable:",
+    "test rdx, rdx",
+    "jz 3f",
+    "2:",
+    "victory_safe_probe_at:",
+    "movzx eax, byte ptr [rcx]",
+    "victory_safe_probe_after:",
+    "cmp rdx, 1",
+    "jbe 3f",
+    "cmp rdx, r8",
+    "jbe 4f",
+    "add rcx, r8",
+    "sub rdx, r8",
+    "jmp 2b",
+    "4:",
+    "lea rcx, [rcx + rdx - 1]",
+    "mov rdx, 1",
+    "jmp 2b",
+    "3:",
+    "mov eax, 1",
+    "ret",
+    "victory_safe_probe_failed:",
+    "xor eax, eax",
+    "ret",
 );
 
 unsafe extern "system" {
@@ -149,6 +237,123 @@ unsafe extern "system" {
     fn victory_safe_merge_at();
     fn victory_safe_merge_after();
     fn victory_safe_merge_failed();
+    fn victory_safe_changed(title: *const u8, seen: *mut u8, records: usize, bits: *mut u64) -> u32;
+    fn victory_safe_changed_at();
+    fn victory_safe_changed_after();
+    fn victory_safe_changed_failed();
+    fn victory_safe_probe_readable(addr: *const u8, len: usize, stride: usize) -> u32;
+    fn victory_safe_probe_at();
+    fn victory_safe_probe_after();
+    fn victory_safe_probe_failed();
+}
+
+/// Ensures any active Mode-1 GPU-only `PAGE_NOACCESS` tripwire overlapping
+/// `[addr, addr + len)` is disarmed and demoted before `safecopy` touches it,
+/// so tripwired pages are never misclassified as unmapped zeros (including by
+/// `host::read_sparse` fallback paths).
+#[inline]
+fn ensure_not_tripwired(addr: *const u8, len: usize) {
+    if len != 0 && crate::watch::tripwire_active() {
+        crate::watch::tripwire_touch(addr as usize, len, false);
+    }
+}
+
+/// Copies `[src_va, src_va + len)` into `dst` when `[src_va, src_va + len)`
+/// overlaps one or more active shadow Mode-1/Mode-2 `PAGE_NOACCESS` tripwires.
+/// Satisfies tripwired sub-ranges from host-side `shadow.data` WITHOUT calling
+/// `watch::tripwire_touch` and WITHOUT faulting `PAGE_NOACCESS` (Spec-Trap #4),
+/// while copying into `dst` via `victory_safe_copy` so faults on `dst` still trap.
+unsafe fn copy_bypassing_tripwire(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    let src_addr = src as usize;
+    let end = src_addr.saturating_add(len);
+    let runs = crate::shadow::tripwired_overlap_runs(src_addr, len);
+    if runs.is_empty() {
+        ensure_not_tripwired(src, len);
+        // SAFETY: caller's contract.
+        return unsafe { victory_safe_copy(dst, src, len) != 0 };
+    }
+    let mut buf = [0u8; 4096];
+    let mut pos = src_addr;
+    for (run_start, run_end) in runs {
+        if pos < run_start {
+            let gap = run_start - pos;
+            ensure_not_tripwired(pos as *const u8, gap);
+            // SAFETY: within `[src, src + len)` and `[dst, dst + len)`.
+            if unsafe { victory_safe_copy(dst.add(pos - src_addr), pos as *const u8, gap) } == 0 {
+                return false;
+            }
+            pos = run_start;
+        }
+        while pos < run_end {
+            let n = (run_end - pos).min(buf.len());
+            let dst_ptr = unsafe { dst.add(pos - src_addr) };
+            match crate::shadow::read_tripwired_checked(pos, &mut buf[..n]) {
+                crate::shadow::TripwiredRead::Ok => {
+                    // SAFETY: `buf` is valid readable stack memory; faults on `dst_ptr` trap cleanly.
+                    if unsafe { victory_safe_copy(dst_ptr, buf.as_ptr(), n) } == 0 {
+                        return false;
+                    }
+                }
+                crate::shadow::TripwiredRead::Mode2Decommitted
+                | crate::shadow::TripwiredRead::NotCovered => {
+                    // ST-6: never return zero-filled bytes for a decommitted Mode-2 piece
+                    // (or concurrent disarm race); disarm/demote first and read live memory.
+                    ensure_not_tripwired(pos as *const u8, n);
+                    // SAFETY: caller's contract.
+                    if unsafe { victory_safe_copy(dst_ptr, pos as *const u8, n) } == 0 {
+                        return false;
+                    }
+                }
+            }
+            pos += n;
+        }
+    }
+    if pos < end {
+        let tail = end - pos;
+        ensure_not_tripwired(pos as *const u8, tail);
+        // SAFETY: within `[src, src + len)` and `[dst, dst + len)`.
+        if unsafe { victory_safe_copy(dst.add(pos - src_addr), pos as *const u8, tail) } == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// The records of 32 bytes at `title` (`records` of them) that differ from
+/// those in `seen`: each is read once, goes over the one in `seen`, and gets
+/// its bit in `bits` (record n: bit n % 64 of word n / 64). False if a page
+/// of title memory could not be read: then the records before it are done,
+/// and the others are as they were.
+///
+/// # Safety
+/// `seen` holds `records * 32` bytes of ours that nothing else reads or
+/// writes meanwhile, and `bits` at least `records.div_ceil(64)` words, all
+/// 0; `title` is as [`copy`]'s source. [`on`] must have been asked.
+pub(crate) unsafe fn changed(title: *const u8, seen: *mut u8, records: usize, bits: &mut [u64]) -> bool {
+    assert!(bits.len() >= records.div_ceil(64));
+    let total_bytes = records.saturating_mul(32);
+    if total_bytes != 0 && crate::shadow::is_tripwired(title as usize, total_bytes) {
+        let mut rec = [0u8; 32];
+        for i in 0..records {
+            let off = i * 32;
+            // SAFETY: caller guarantees `seen` holds `records * 32` bytes; `copy_bypassing_tripwire`
+            // never disarms active shadow tripwires and traps any missing guest page.
+            if !unsafe { copy_bypassing_tripwire(rec.as_mut_ptr(), title.add(off), 32) } {
+                return false;
+            }
+            // SAFETY: `seen` is exclusively writable for `records * 32` bytes.
+            let seen_rec = unsafe { std::slice::from_raw_parts_mut(seen.add(off), 32) };
+            if seen_rec != rec {
+                seen_rec.copy_from_slice(&rec);
+                bits[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        return true;
+    }
+    ensure_not_tripwired(title, total_bytes);
+    // SAFETY: a fault reading title memory leaves through the failing exit
+    // ([`failing_exit`]); the rest is the caller's.
+    unsafe { victory_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0 }
 }
 
 /// What [`merge`] did.
@@ -179,6 +384,7 @@ pub(crate) struct Merged {
 /// [`copy`]'s. The stretch lies in one page of 4 KiB of title memory. [`on`]
 /// must have been asked.
 pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: usize, take: bool) -> Merged {
+    ensure_not_tripwired(title.cast_const(), len);
     let mut out = Merged { there: true, ..Merged::default() };
     let mut at = 0;
     while at < len {
@@ -289,6 +495,7 @@ pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
 pub(crate) unsafe fn put_changed(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
     assert_eq!(was.len(), now.len());
     let n = now.len();
+    ensure_not_tripwired(dst.cast_const(), n);
     let head = dst.addr().wrapping_neg() & 3;
     let head = head.min(n);
     let blocks = (n - head) / 32;
@@ -338,9 +545,124 @@ pub(crate) fn on() -> bool {
 /// Of the two ranges, what is not title memory must be valid, and no Rust
 /// reference may cover the destination. [`on`] must have been asked.
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    // Writes to guest memory must still legitimately disarm any tripwire on `dst`.
+    ensure_not_tripwired(dst.cast_const(), len);
+    // Spec-Trap #4: satisfy reads overlapping active shadow Mode-1/Mode-2 tripwires
+    // from host-side `shadow.data` WITHOUT disarming `watch::tripwire_touch` and
+    // WITHOUT faulting `PAGE_NOACCESS`.
+    if crate::shadow::is_tripwired(src as usize, len) {
+        // SAFETY: caller's contract.
+        return unsafe { copy_bypassing_tripwire(dst, src, len) };
+    }
+    ensure_not_tripwired(src, len);
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
     unsafe { victory_safe_copy(dst, src, len) != 0 }
+}
+
+/// Probes `[addr, addr + len)` for readability at `stride`-byte intervals plus
+/// the final byte, without mutating or dirtying any page. Returns `true` if
+/// `len == 0` or every probed byte was readable without faulting.
+///
+/// # Safety
+/// [`on`] must have been asked (which installs the [`crate::watch`] fault
+/// handler). Non-mutating read-only probe; never dirties pages.
+pub(crate) unsafe fn probe_readable(addr: *const u8, len: usize, stride: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let stride = stride.max(1);
+    // Spec-Trap #4: active shadow tripwires are armed strictly on committed pages;
+    // bypass them without touching `PAGE_NOACCESS` or disarming via `tripwire_touch`.
+    if crate::shadow::is_tripwired(addr as usize, len) {
+        let start = addr as usize;
+        let end = start.saturating_add(len);
+        let runs = crate::shadow::tripwired_overlap_runs(start, len);
+        let mut pos = start;
+        for (run_start, run_end) in runs {
+            if pos < run_start {
+                let gap = run_start - pos;
+                ensure_not_tripwired(pos as *const u8, gap);
+                // SAFETY: caller's contract.
+                if unsafe { victory_safe_probe_readable(pos as *const u8, gap, stride) } == 0 {
+                    return false;
+                }
+            }
+            pos = run_end;
+        }
+        if pos < end {
+            let tail = end - pos;
+            ensure_not_tripwired(pos as *const u8, tail);
+            // SAFETY: caller's contract.
+            return unsafe { victory_safe_probe_readable(pos as *const u8, tail, stride) != 0 };
+        }
+        return true;
+    }
+    ensure_not_tripwired(addr, len);
+    // SAFETY: a fault reading `addr` leaves through the failing exit
+    // ([`failing_exit`]); `stride >= 1` guarantees termination.
+    unsafe { victory_safe_probe_readable(addr, len, stride) != 0 }
+}
+
+/// Counts how many `stride`-spaced chunks covering `[addr, addr + len)` (where
+/// chunk `i` covers `[addr + i * stride, (addr + (i + 1) * stride).min(addr + len))`)
+/// are readable.
+///
+/// # Safety
+/// [`on`] must have been asked (which installs the [`crate::watch`] fault
+/// handler). Non-mutating read-only probe; never dirties pages.
+#[allow(dead_code)]
+pub(crate) unsafe fn count_readable(addr: *const u8, len: usize, stride: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let stride = stride.max(1);
+    // SAFETY: caller's contract.
+    if unsafe { probe_readable(addr, len, stride) } {
+        return len.div_ceil(stride);
+    }
+    let mut count = 0;
+    let mut off = 0;
+    while off < len {
+        let chunk_len = (len - off).min(stride);
+        // SAFETY: `probe_readable` traps faults; `wrapping_add` avoids UB on unmapped addresses.
+        if unsafe { probe_readable(addr.wrapping_add(off), chunk_len, stride) } {
+            count += 1;
+        }
+        off += chunk_len;
+    }
+    count
+}
+
+/// Returns the total byte length of readable `stride`-spaced chunks covering
+/// `[addr, addr + len)`.
+///
+/// # Safety
+/// [`on`] must have been asked (which installs the [`crate::watch`] fault
+/// handler). Non-mutating read-only probe; never dirties pages.
+pub(crate) unsafe fn readable_bytes(addr: *const u8, len: usize, stride: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let stride = stride.max(1);
+    // SAFETY: caller's contract.
+    if unsafe { probe_readable(addr, len, stride) } {
+        return len;
+    }
+    let mut total = 0;
+    let mut off = 0;
+    while off < len {
+        let chunk_len = (len - off).min(stride);
+        // SAFETY: `probe_readable` traps faults; `wrapping_add` avoids UB on unmapped addresses.
+        if unsafe { probe_readable(addr.wrapping_add(off), chunk_len, stride) } {
+            total += chunk_len;
+        }
+        off += chunk_len;
+    }
+    total
 }
 
 /// For the fault handler: where a fault at instruction `at` is to go on, if
@@ -353,6 +675,14 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_put_at as *const () as usize, victory_safe_put_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_put_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_changed_at as *const () as usize, victory_safe_changed_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_changed_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_probe_at as *const () as usize, victory_safe_probe_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_probe_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
     (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
@@ -407,6 +737,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The records that differ get their bits and go over those last seen;
+    /// a page that is not there fails, with the records before it done.
+    #[test]
+    fn changed_records_are_found_and_taken() {
+        assert!(on());
+        let pages = Pages::new(3 << 12);
+        pages.fill();
+        let records: usize = (3 << 12) / 32;
+        // SAFETY: inside the allocation.
+        let title = unsafe { std::slice::from_raw_parts(pages.0, pages.1) }.to_vec();
+        let mut seen = title.clone();
+        let mut differ = Vec::new();
+        for n in [0usize, 1, 63, 64, 65, 200, 383] {
+            seen[n * 32 + n % 32] ^= 0x11;
+            differ.push(n);
+        }
+        let mut bits = vec![0u64; records.div_ceil(64)];
+        // SAFETY: inside the allocation; `seen` and `bits` are ours.
+        assert!(unsafe { changed(pages.0, seen.as_mut_ptr(), records, &mut bits) });
+        let found: Vec<usize> = (0..records).filter(|n| bits[n / 64] >> (n % 64) & 1 != 0).collect();
+        assert_eq!(found, differ);
+        assert_eq!(seen, title);
+        bits.fill(0);
+        // SAFETY: as above.
+        assert!(unsafe { changed(pages.0, seen.as_mut_ptr(), records, &mut bits) });
+        assert!(bits.iter().all(|&b| b == 0));
+        // The second page is not there: records 0 and 200 (on the third) differ.
+        for n in [0usize, 200] {
+            seen[n * 32] ^= 0x22;
+        }
+        // SAFETY: a page of our allocation.
+        unsafe { VirtualFree(pages.0.add(4096).cast(), 4096, MEM_DECOMMIT) };
+        let mut bits = vec![0u64; records.div_ceil(64)];
+        // SAFETY: as above; the page that is not there fails the call.
+        assert!(!unsafe { changed(pages.0, seen.as_mut_ptr(), records, &mut bits) });
+        let found: Vec<usize> = (0..records).filter(|n| bits[n / 64] >> (n % 64) & 1 != 0).collect();
+        assert_eq!(found, [0]);
+        assert_eq!(seen[..32], title[..32]);
+        assert_ne!(seen[200 * 32..201 * 32], title[200 * 32..201 * 32]);
     }
 
     /// The dwords that changed are stored, and no byte of any other, at
@@ -717,5 +1088,225 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn probe_readable_handles_committed_decommitted_noaccess_and_readonly() {
+        assert!(on());
+        let pages = Pages::new(1 << 16);
+        pages.fill();
+        let unmapped: *const u8 = std::ptr::without_provenance(0x1000);
+        let mut old = 0;
+
+        // SAFETY: `on()` installed the fault handler; all offsets lie within `pages` or test unmapped trapping.
+        unsafe {
+            // Zero-length always succeeds, even on unmapped addresses or zero stride.
+            assert!(probe_readable(pages.0, 0, 4096));
+            assert!(probe_readable(pages.0, 0, 0));
+            assert!(probe_readable(unmapped, 0, 4096));
+
+            // Single byte, unaligned offsets, and exact page boundaries on committed memory.
+            for off in [0usize, 1, 7, 4095] {
+                assert!(probe_readable(pages.0.add(off), 1, 4096));
+                assert!(probe_readable(pages.0.add(off), 1, 0));
+                assert!(probe_readable(pages.0.add(off), 4095, 4096));
+                assert!(probe_readable(pages.0.add(off), 4096, 4096));
+                assert!(probe_readable(pages.0.add(off), 4097, 4096));
+            }
+            assert!(probe_readable(pages.0, 1 << 16, 4096));
+
+            // Unmapped address fails.
+            assert!(!probe_readable(unmapped, 1, 4096));
+            assert!(!probe_readable(unmapped, 4096, 4096));
+
+            // PAGE_READONLY is readable.
+            assert_ne!(VirtualProtect(pages.0.add(4096).cast(), 4096, PAGE_READONLY, &mut old), 0);
+            assert!(probe_readable(pages.0, 1 << 16, 4096));
+            assert!(probe_readable(pages.0.add(4096), 4096, 4096));
+            assert_ne!(VirtualProtect(pages.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old), 0);
+
+            // PAGE_NOACCESS fails whenever touched (start, middle, or exact last byte).
+            assert_ne!(VirtualProtect(pages.0.add(2 * 4096).cast(), 4096, PAGE_NOACCESS, &mut old), 0);
+            assert!(!probe_readable(pages.0, 1 << 16, 4096));
+            assert!(!probe_readable(pages.0.add(2 * 4096), 1, 4096));
+            assert!(!probe_readable(pages.0.add(4096), 4097, 4096));
+            assert!(probe_readable(pages.0, 2 * 4096, 4096));
+            assert!(probe_readable(pages.0.add(3 * 4096), 4096, 4096));
+            assert_ne!(VirtualProtect(pages.0.add(2 * 4096).cast(), 4096, PAGE_READWRITE, &mut old), 0);
+
+            // MEM_DECOMMIT in middle.
+            assert_ne!(VirtualFree(pages.0.add(8 * 4096).cast(), 4096, MEM_DECOMMIT), 0);
+            assert!(!probe_readable(pages.0, 1 << 16, 4096));
+            assert!(!probe_readable(pages.0.add(7 * 4096 + 1), 4096, 4096));
+            assert!(probe_readable(pages.0, 8 * 4096, 4096));
+            assert!(probe_readable(pages.0.add(9 * 4096), 7 * 4096, 4096));
+
+            // MEM_DECOMMIT at start.
+            assert_ne!(VirtualFree(pages.0.cast(), 4096, MEM_DECOMMIT), 0);
+            assert!(!probe_readable(pages.0, 4096, 4096));
+            assert!(!probe_readable(pages.0, 2 * 4096, 4096));
+            assert!(probe_readable(pages.0.add(4096), 7 * 4096, 4096));
+
+            // MEM_DECOMMIT at end.
+            assert_ne!(VirtualFree(pages.0.add(15 * 4096).cast(), 4096, MEM_DECOMMIT), 0);
+            assert!(!probe_readable(pages.0.add(9 * 4096), 7 * 4096, 4096));
+            assert!(!probe_readable(pages.0.add(14 * 4096 + 1), 4096, 4096));
+            assert!(probe_readable(pages.0.add(9 * 4096), 6 * 4096, 4096));
+        }
+    }
+
+    #[test]
+    fn count_readable_and_readable_bytes_skip_holes_accurately() {
+        assert!(on());
+        let pages = Pages::new(8 * 4096);
+        pages.fill();
+        let mut old = 0;
+
+        // SAFETY: `on()` installed the fault handler; all operations are on `pages`.
+        unsafe {
+            // Zero length and fully-readable fast path.
+            assert_eq!(count_readable(pages.0, 0, 4096), 0);
+            assert_eq!(readable_bytes(pages.0, 0, 4096), 0);
+            assert_eq!(count_readable(pages.0, 8 * 4096, 4096), 8);
+            assert_eq!(readable_bytes(pages.0, 8 * 4096, 4096), 8 * 4096);
+
+            // Punch holes: decommit pages 2 and 5, NOACCESS page 4, READONLY page 6.
+            assert_ne!(VirtualFree(pages.0.add(2 * 4096).cast(), 4096, MEM_DECOMMIT), 0);
+            assert_ne!(VirtualFree(pages.0.add(5 * 4096).cast(), 4096, MEM_DECOMMIT), 0);
+            assert_ne!(VirtualProtect(pages.0.add(4 * 4096).cast(), 4096, PAGE_NOACCESS, &mut old), 0);
+            assert_ne!(VirtualProtect(pages.0.add(6 * 4096).cast(), 4096, PAGE_READONLY, &mut old), 0);
+
+            // Readable pages: 0, 1, 3, 6 (readonly), 7 => 5 pages.
+            assert_eq!(count_readable(pages.0, 8 * 4096, 4096), 5);
+            assert_eq!(readable_bytes(pages.0, 8 * 4096, 4096), 5 * 4096);
+
+            // Unaligned tail on readable page 7.
+            assert_eq!(count_readable(pages.0, 7 * 4096 + 321, 4096), 5);
+            assert_eq!(readable_bytes(pages.0, 7 * 4096 + 321, 4096), 4 * 4096 + 321);
+
+            // Unaligned tail on decommitted page 5.
+            assert_eq!(count_readable(pages.0, 5 * 4096 + 321, 4096), 3);
+            assert_eq!(readable_bytes(pages.0, 5 * 4096 + 321, 4096), 3 * 4096);
+
+            // Unaligned start + tail: chunk 0 (p0..p1), chunk 6 (p6..p7), and tail chunk 7 (p7) are readable.
+            assert_eq!(count_readable(pages.0.add(100), 7 * 4096 + 123, 4096), 3);
+            assert_eq!(readable_bytes(pages.0.add(100), 7 * 4096 + 123, 4096), 2 * 4096 + 123);
+        }
+    }
+
+    #[test]
+    fn safecopy_recognizes_tripwire_pages_and_never_zeroes_them() {
+        assert!(on());
+        let src = Pages::new(4 * 4096);
+        let dst = Pages::new(4 * 4096);
+        src.fill();
+        let id = 0x5AFE_C091u64;
+        let arm_retry = |tid: u64| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !crate::watch::tripwire_arm(tid, src.0 as usize, src.1) {
+                assert!(std::time::Instant::now() < deadline, "tripwire_arm timed out");
+                std::thread::yield_now();
+            }
+        };
+        arm_retry(id);
+        assert!(crate::watch::tripwire_active());
+        // SAFETY: both allocations are live; safecopy must disarm the tripwire
+        // and read the true bytes rather than treating PAGE_NOACCESS as unmapped.
+        unsafe {
+            assert!(probe_readable(src.0, src.1, 4096));
+        }
+        // Re-arm and test `copy()` directly as well.
+        arm_retry(id + 1);
+        unsafe {
+            std::ptr::write_bytes(dst.0, 0, dst.1);
+            assert!(copy(dst.0, src.0, src.1));
+            let s = std::slice::from_raw_parts(src.0, src.1);
+            let d = std::slice::from_raw_parts(dst.0, dst.1);
+            assert_eq!(d, s);
+        }
+        crate::watch::tripwire_disarm_id(id);
+        crate::watch::tripwire_disarm_id(id + 1);
+    }
+
+    /// Exhaustive parity check over all 256 8-dword bitmasks for scalar
+    /// `tzcnt`/`blsr` `victory_safe_merge` & `victory_safe_put`, including
+    /// `title == now` no-op store skip on read-only pages.
+    #[test]
+    fn tzcnt_blsr_merge_and_put_cover_all_256_dword_masks_and_noop_skip() {
+        assert!(on());
+        let pages = Pages::new(4096);
+        let mut old = 0u32;
+        for mask in 0u16..=255 {
+            let mut title_init = [0x11u8; 32];
+            let mut held = [0x22u8; 32];
+            let mut now = held;
+            for d in 0..8usize {
+                title_init[d * 4..d * 4 + 4].copy_from_slice(&(0x1000u32 + d as u32).to_le_bytes());
+                if (mask >> d) & 1 != 0 {
+                    // Mutate only 1 byte inside the dword (always high-bit set so it never
+                    // equals `held` (0x22) or `title_init` (bytes <= 0x10)).
+                    let byte_off = d * 4 + (d % 4);
+                    now[byte_off] = 0x80 | ((d as u8).wrapping_mul(13).wrapping_add(mask as u8) & 0x7F);
+                }
+            }
+            // SAFETY: inside our committed 4 KiB page.
+            let done = unsafe {
+                std::ptr::copy_nonoverlapping(title_init.as_ptr(), pages.0, 32);
+                merge(pages.0, now.as_ptr(), held.as_mut_ptr(), 32, false)
+            };
+            assert!(done.there);
+            assert_eq!(done.new, u64::from(mask != 0), "mask {mask:#04x}");
+            assert_eq!(done.dwords, u64::from(mask.count_ones()), "mask {mask:#04x}");
+            assert_eq!(held, now);
+            // SAFETY: inside our committed page.
+            let got = unsafe { std::slice::from_raw_parts(pages.0, 32) };
+            for i in 0..32 {
+                let d = i / 4;
+                let expect = if (mask >> d) & 1 != 0 && i == d * 4 + (d % 4) {
+                    now[i]
+                } else {
+                    title_init[i]
+                };
+                assert_eq!(got[i], expect, "mask {mask:#04x} byte {i}");
+            }
+
+            // `put_changed` parity on the same 8-dword mask.
+            let was_put = [0x33u8; 32];
+            let mut now_put = was_put;
+            for d in 0..8usize {
+                if (mask >> d) & 1 != 0 {
+                    now_put[d * 4..d * 4 + 4].copy_from_slice(&(0x5000u32 + d as u32).to_le_bytes());
+                }
+            }
+            // SAFETY: inside our committed page.
+            unsafe {
+                std::ptr::write_bytes(pages.0, 0xCC, 32);
+                assert!(put_changed(pages.0, &was_put, &now_put));
+                let got_put = std::slice::from_raw_parts(pages.0, 32);
+                for d in 0..8usize {
+                    let expect = if (mask >> d) & 1 != 0 {
+                        &now_put[d * 4..d * 4 + 4]
+                    } else {
+                        &[0xCC; 4][..]
+                    };
+                    assert_eq!(&got_put[d * 4..d * 4 + 4], expect, "put mask {mask:#04x} dword {d}");
+                }
+            }
+        }
+
+        // `title == now` no-op skip invariant (V2): even when `now != held`, if
+        // title memory already holds `now`, `merge` must issue ZERO stores (so
+        // it succeeds without faulting on a `PAGE_READONLY` page!).
+        let mut held = [0x01u8; 32];
+        let now = [0x77u8; 32];
+        // SAFETY: our committed page, protected RO during merge and restored to RW.
+        unsafe {
+            std::ptr::copy_nonoverlapping(now.as_ptr(), pages.0, 32);
+            assert_ne!(VirtualProtect(pages.0.cast(), 4096, PAGE_READONLY, &mut old), 0);
+            let done = merge(pages.0, now.as_ptr(), held.as_mut_ptr(), 32, false);
+            assert_ne!(VirtualProtect(pages.0.cast(), 4096, PAGE_READWRITE, &mut old), 0);
+            assert_eq!(done, Merged { new: 1, dwords: 0, there: true });
+            assert_eq!(held, now);
+        }
     }
 }

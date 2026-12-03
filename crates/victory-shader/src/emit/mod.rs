@@ -55,7 +55,7 @@
 //!   require SM 6.6 atomic support on typed and descriptor-heap resources.
 //!
 //! Entry points: [`translate`] (container bytes as the title passes them
-//! at pipeline creation â†’ [`HostShader`]), [`emit`] (the same with the
+//! at pipeline creation → [`HostShader`]), [`emit`] (the same with the
 //! earlier stages already run). The root constants of each stage must
 //! cover [`HostShader::user_data_dwords`]. Stability: these types and the
 //! binding scheme are what pipeline creation builds on; changes are
@@ -87,6 +87,8 @@ mod cube_lod_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
+mod helper_lane_tests;
+#[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
@@ -94,6 +96,9 @@ mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
+mod rayquery_lift;
+#[cfg(all(test, windows))]
+mod rayquery_tests;
 mod rect;
 mod sampler;
 mod shader;
@@ -117,13 +122,19 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
+pub use rayquery_lift::{BvhLoopAudit, BvhShaderAudit, audit_bvh_program};
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, lds_init_hoist_on, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    DXR_NORMALS_DATA_BASE, DXR_NORMALS_FALLBACK, DXR_NORMALS_GEOM_BASE, DXR_NORMALS_MAX_TLAS,
+    DXR_NORMALS_TLAS_STRIDE, DXR_NORMALS_WORDS, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY,
+    ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_DXR_NORMALS, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, USER_DISPATCH_SPREAD,
+    USER_DISPATCH_THREADS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
+    constants_raw, pack_oct_normal_u32, raw_views, set_raw_views, set_view_heap_limit,
+    view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -146,6 +157,151 @@ pub fn loop_limit() -> u32 {
         } else {
             lower::LOOP_LIMIT
         }
+    })
+}
+
+/// Whether FP16 half caching, constant/idempotent `IMin/IMax/UMin/UMax` folding,
+/// direct RDNA `threadIdInGroup`, RDNA 3/5-op `norm_quotient`, trimmed
+/// `format_load` masks, guarded `buffer_load_ushort/sshort`, and `Effect::Pure`
+/// `isHelperLane` are enabled (`VICTORY_RDNA_FP16_OPT=1` enables; off by
+/// default on RX 9070 XT to avoid extending f32 VGPR live ranges).
+/// Part of the translation: the shader cache keys on it.
+pub fn rdna_fp16_opt_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_rdna_fp16_opt() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_RDNA_FP16_OPT").is_some_and(|v| v == "1")
+    })
+}
+
+/// Whether native RDNA/DXIL VALU lowering is enabled: 1-op `UiToFp` for
+/// `v_cvt_f32_u32` on RDNA, native `IMin`/`IMax`/`UMin`/`UMax`, `Ubfe`/`Ibfe`,
+/// `Msad`, `And(0xFFFFFF)` for `u24` ops, and optimized `med3` on RDNA
+/// (`VICTORY_RDNA_VALU_OPT=1` enables; off by default because opaque DXIL
+/// intrinsics inhibit `bitcode::opt` folding and regressed RX 9070 XT GPU time).
+/// Part of the translation: the shader cache keys on it.
+pub fn rdna_valu_opt_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_rdna_valu_opt() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_RDNA_VALU_OPT").is_some_and(|v| v == "1")
+    })
+}
+
+/// Whether `legacy_mul` / `legacy_fmad` use extended `bounded()` analysis and
+/// post-folding zero-guard elision (`VICTORY_LEGACY_MUL_OPT=0` disables both;
+/// on by default). Part of the translation: the shader cache keys on it.
+pub fn legacy_mul_opt_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_legacy_mul_opt() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_LEGACY_MUL_OPT").is_none_or(|v| v != "0")
+    })
+}
+
+/// Whether `v_mul_legacy_f32` and `v_mac/mad/fma_legacy_f32` lower directly to
+/// plain `Bin::Mul` / `FMad` on AMD RDNA without zero-guards
+/// (`VICTORY_LEGACY_MUL_PLAIN=1` enables; off by default to preserve exact
+/// `0 * Inf = 0` semantics). Part of the translation: the shader cache keys on it.
+pub fn legacy_mul_plain_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_legacy_mul_plain() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_LEGACY_MUL_PLAIN").is_some_and(|v| v == "1")
+    })
+}
+
+/// Whether RDNA/DXIL optimizations are enabled: Wave32 `wave_base` LDS/barrier/atomic
+/// elision on AMD RDNA, barrier-separated multi-wave `lds_safe` Wave32 relaxation,
+/// bindless `SLOT_STRIDES` diamond skip under `VICTORY_PORT_CBV=1` + vector raw loads,
+/// and native `dx.op.binaryWithTwoOuts.i32` (`IMul`/`UMul`) for `mul_hi`
+/// (`VICTORY_RDNA_OPT=0` disables all four; on by default). Part of the translation:
+/// the shader cache keys on it.
+pub fn rdna_opt_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_rdna_opt() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_RDNA_OPT").is_none_or(|v| v != "0")
+    })
+}
+
+/// Whether `v_rcp_f32`/`v_rcp_iflag_f32` emits `arcp`, IEEE `v_div_scale..v_div_fixup`
+/// sequences collapse into strict IEEE `fdiv`, and `v_mac_legacy_f32`/`v_mad_legacy_f32`
+/// use the `rdna::LEGACY` fast path (`VICTORY_FAST_RCP=0` disables all three; on by
+/// default). Part of the translation: the shader cache keys on it.
+pub fn fast_rcp_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_fast_rcp() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_FAST_RCP").is_none_or(|v| v != "0")
+    })
+}
+
+/// Whether mesh shaders forward console `s_sendmsg(MSG_GS_ALLOC_REQ)` (`m0`)
+/// vertex/primitive counts to `dx.op.setMeshOutputCounts` and bound primitive
+/// zero-initialization by the dynamic primitive count (`VICTORY_MESH_ALLOC_COUNTS=0`
+/// preserves static `(max_vertices, max_primitives)`; on by default). Part of the
+/// translation: the shader cache keys on it.
+pub fn mesh_alloc_counts_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_mesh_alloc_counts() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_MESH_ALLOC_COUNTS").is_none_or(|v| v != "0")
+    })
+}
+
+/// Whether compute `s_barrier` instructions narrow their DXIL memory fence mode
+/// using CFG UAV-write reachability and console `s_waitcnt` flags
+/// (`VICTORY_NARROW_BARRIER=0` preserves legacy `mode=11` whenever the shader writes
+/// any UAV; on by default). Part of the translation: the shader cache keys on it.
+pub fn narrow_barrier_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_narrow_barrier() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_NARROW_BARRIER").is_none_or(|v| v != "0")
+    })
+}
+
+/// Whether translated loops keep their stage-capped safety iteration counter
+/// (`LOOP_LIMIT`) on dynamic loops (`VICTORY_LOOP_LIMIT=0` disables all loop
+/// counters for profiling; on by default). Part of the translation: the shader
+/// cache keys on it.
+pub fn loop_limit_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_loop_limit_enabled() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_LOOP_LIMIT")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
     })
 }
 
@@ -201,6 +357,251 @@ pub fn builder_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+/// Whether ray-tracing traversal shaders lower to native DXIL SM 6.6
+/// `RayQuery` (`VICTORY_NATIVE_RT=1`, off by default). Part of the
+/// translation: the shader cache keys on it.
+pub fn native_rt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_NATIVE_RT")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            == Some("1")
+    })
+}
+
+/// Whether closest-hit (`accept_first_hit == false`) `AnyHit` traversal loops
+/// also lift to SM 6.6 `RayQuery::Proceed()` (`VICTORY_NATIVE_RT_ANYHIT=1`,
+/// off by default; `OpaqueOnly`, `FrontBackTrack`, and `accept_first_hit`
+/// `AnyHit` loops always lift under `VICTORY_NATIVE_RT=1`).
+pub fn native_rt_anyhit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_NATIVE_RT_ANYHIT")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            == Some("1")
+    })
+}
+
+/// Whether eligible `RAY_FLAG_NONE` closest-hit `AnyHit` loops split into a
+/// Pass 1 (`CULL_NON_OPAQUE`) `tMax` pre-shrink followed by Pass 2 (`CULL_OPAQUE`)
+/// `AnyHit` (`VICTORY_NATIVE_RT_TWO_PASS=0` disables; on by default when
+/// `VICTORY_NATIVE_RT_ANYHIT=1`).
+pub fn native_rt_two_pass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_NATIVE_RT_TWO_PASS").is_none_or(|v| v != "0")
+    })
+}
+
+/// Whether two-pass `tMax` pre-shrink (`CULL_NON_OPAQUE` Pass 1 -> `CULL_OPAQUE` Pass 2)
+/// also enables for closest-hit `AnyHit` loops that carry `state_vars`
+/// (`VICTORY_NATIVE_RT_TWOPASS_STATE=0` disables; on by default). Part of the
+/// translation: the shader cache keys on it.
+pub fn native_rt_twopass_state() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_native_rt_twopass_state() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_NATIVE_RT_TWOPASS_STATE").is_none_or(|v| v != "0")
+    })
+}
+
+/// How `RAY_FLAG_FORCE_NON_OPAQUE` `AnyHit` loops are lowered under `VICTORY_NATIVE_RT=1`
+/// (`VICTORY_NATIVE_RT_FNO_MODE`):
+/// - `0`: do not lift `FORCE_NON_OPAQUE` closest-hit `AnyHit` loops (SW-BVH baseline A/B).
+/// - `1`: lift directly as a `FORCE_NON_OPAQUE` `Proceed()` loop.
+/// - `2` (default): lift with a speculative opaque Pass 1 (`FORCE_OPAQUE`), one-shot `AnyHit`
+///   check, and exact `FORCE_NON_OPAQUE` fallback on reject (stateless pure loops).
+///
+/// Part of the translation: the shader cache keys on it.
+pub fn native_rt_fno_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = lower::test_native_rt_fno_mode() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("VICTORY_NATIVE_RT_FNO_MODE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("0") => 0,
+            Some("1") => 1,
+            _ => 2,
+        }
+    })
+}
+
+/// Whether descriptor handle hoisting (`hoist_loaded_block` / `hoist_fetched_block`) is
+/// suppressed inside lifted `AnyHit` bodies to avoid carrying extra VGPR handles across
+/// `RayQuery::Proceed()` (`VICTORY_NATIVE_RT_NO_HOIST_ANYHIT=0` re-enables hoisting; on
+/// by default). Part of the translation: the shader cache keys on it.
+pub fn native_rt_no_hoist_anyhit() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::test_native_rt_no_hoist_anyhit() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_NATIVE_RT_NO_HOIST_ANYHIT").is_none_or(|v| v != "0")
+    })
+}
+
+/// Whether `FrontBackTrack` loops opt into two pure-opaque zero-exit traces
+/// (`CULL_BACK` + `CULL_FRONT`) instead of the exact single-pass `FORCE_NON_OPAQUE`
+/// `Proceed()` loop (`VICTORY_NATIVE_RT_FBT_TWOPASS=1`; off by default because
+/// DXR hardware ignores face-cull flags on `TRIANGLE_CULL_DISABLE` instances,
+/// causing self-intersection fireflies and reflection streaks on double-sided geometry).
+pub fn native_rt_fbt_two_pass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_NATIVE_RT_FBT_TWOPASS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            == Some("1")
+    })
+}
+
+/// Optional `InstanceInclusionMask` bitmask tagging `TRIANGLE_CULL_DISABLE` instances for
+/// exact 3-pass mask-split `FrontBackTrack` (`VICTORY_NATIVE_RT_FBT_SPLIT_MASK`, accepts
+/// hex like `0x02`, decimal, `1` -> `0x80`, or `0` to disable; default `0` so no guest mask
+/// bit — such as bit `0x02` used by `CS_ScreenProbes_TraceRays_BVH_*` `0xDA` — is hijacked).
+/// Part of the translation: the shader cache keys on it.
+pub fn native_rt_fbt_split_mask() -> u8 {
+    #[cfg(test)]
+    if let Some(m) = lower::test_native_rt_fbt_split_mask() {
+        return m;
+    }
+    static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        parse_fbt_split_mask(
+            std::env::var("VICTORY_NATIVE_RT_FBT_SPLIT_MASK")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn parse_fbt_split_mask(raw: Option<&str>) -> u8 {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    let parsed = if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        v.parse::<u32>().ok()
+    };
+    match parsed {
+        Some(0) | None => 0,
+        Some(1) => 0x80,
+        Some(n) => (n & 0xFF) as u8,
+    }
+}
+
+/// Whether a shader identified by `hash_hex` is selected by
+/// `VICTORY_NATIVE_RT_FILTER`: when unset or empty, matches every shader;
+/// otherwise matches comma-separated substrings case-insensitively.
+pub fn native_rt_matches(hash_hex: &str) -> bool {
+    static FILTER: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let needles = FILTER.get_or_init(|| {
+        std::env::var("VICTORY_NATIVE_RT_FILTER")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
+    if needles.is_empty() {
+        return true;
+    }
+    let hay = hash_hex.to_ascii_lowercase();
+    needles.iter().any(|n| hay.contains(n.as_str()))
+}
+
+thread_local! {
+    static CURRENT_SHADER_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static CURRENT_NATIVE_RT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NATIVE_RT_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Temporarily overrides `native_rt()` on the current thread for diagnostic
+/// SW-BVH vs. Native DXR dual-translation diffing (`VICTORY_NATIVE_RT_DIFF`).
+pub fn with_native_rt_override<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            NATIVE_RT_OVERRIDE.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = NATIVE_RT_OVERRIDE.with(|cell| cell.replace(Some(on)));
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Tags translations run inside `f` with an external shader identifier (e.g.
+/// the 16-char BLAKE3 container hash) for `VICTORY_NATIVE_RT_FILTER` matching.
+pub fn with_shader_id<T>(id: &str, f: impl FnOnce() -> T) -> T {
+    struct Guard(Option<String>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CURRENT_SHADER_ID.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = CURRENT_SHADER_ID.with(|cell| cell.borrow_mut().replace(id.to_owned()));
+    let _guard = Guard(prev);
+    f()
+}
+
+pub(super) fn native_rt_active() -> bool {
+    CURRENT_NATIVE_RT.with(std::cell::Cell::get)
+}
+
+fn with_native_rt_active<T>(active: bool, f: impl FnOnce() -> T) -> T {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CURRENT_NATIVE_RT.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = CURRENT_NATIVE_RT.with(|cell| cell.replace(active));
+    let _guard = Guard(prev);
+    f()
+}
+
+fn native_rt_selected(digest: &[u8; 16]) -> bool {
+    if let Some(ov) = NATIVE_RT_OVERRIDE.with(std::cell::Cell::get) {
+        return ov;
+    }
+    if !native_rt() {
+        return false;
+    }
+    let ext_match = CURRENT_SHADER_ID.with(|cell| {
+        cell.borrow()
+            .as_deref()
+            .is_some_and(native_rt_matches)
+    });
+    if ext_match {
+        return true;
+    }
+    let mut hex = String::with_capacity(32);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    native_rt_matches(&hex)
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -221,6 +622,30 @@ pub fn builder_bounds() -> bool {
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+}
+
+/// On a host whose shaders run on the console's own kind of hardware (AMD
+/// RDNA, [`set_host_rdna`]): whether eligible console `wave64` compute shaders
+/// lower to exact barrier-free Wave32 (`VICTORY_RDNA_WAVE32`):
+/// - unset or `0`: off (only lifted `AnyHit` shaders use exact RDNA Wave32).
+/// - `1`: `!crosses` shaders only (100% bit-exact, zero barriers, zero wave
+///   approximation).
+/// - `2`: `!crosses` plus `wave_local` idiom shaders passing the strict
+///   `v_readfirstlane_b32` soundness guard (never `split_lds`, LDS exchange, or
+///   `LOCAL_ANY`).
+///
+/// Part of the translation: the shader cache keys on it.
+pub fn rdna_wave32() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = lower::test_rdna_wave32() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_RDNA_WAVE32").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
@@ -300,6 +725,20 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
+    out.push(rdna_wave32());
+    out.push(u8::from(loop_limit_enabled()));
+    out.push(u8::from(narrow_barrier_on()));
+    out.push(u8::from(mesh_alloc_counts_on()));
+    out.push(u8::from(fast_rcp_on()));
+    out.push(u8::from(rdna_opt_on()));
+    out.push(u8::from(legacy_mul_opt_on()));
+    out.push(u8::from(legacy_mul_plain_on()));
+    out.push(u8::from(rdna_valu_opt_on()));
+    out.push(u8::from(rdna_fp16_opt_on()));
+    out.push(u8::from(native_rt_twopass_state()));
+    out.push(native_rt_fno_mode());
+    out.push(u8::from(native_rt_no_hoist_anyhit()));
+    out.push(native_rt_fbt_split_mask());
     out
 }
 
@@ -354,6 +793,22 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Table descriptors (root parameter, dword offset in the table) whose
+    /// buffer the shader reads or writes sixteen bits a channel
+    /// (`buffer_load_format_d16_*`, `buffer_store_format_d16_*`, or a format
+    /// load whose every use reads one half as a half float), in order. On the
+    /// console each channel's 16 bits move as they are through a 16-bit float
+    /// view and through a 16-bit integer one alike (the title keeps half
+    /// floats, and indices beside them, in `R16G16B16A16_UINT` and `R16_UINT`
+    /// buffers). The DXIL moves them as unsigned integers, which an unsigned
+    /// 16-bit view carries unchanged; the host shows the shader a 16-bit float
+    /// or signed buffer view at these places as the unsigned format of the
+    /// same layout.
+    /// shortcut: a view in a normalised 16-bit format, whose values the
+    /// console would convert to halves, is read as its integers; a descriptor
+    /// picked at run time keeps the float/`SLOT_TABLE_STRIDES` path (its slot,
+    /// and so its format, is known only then).
+    pub half_views: Vec<(u8, u32)>,
 }
 
 impl HostShader {
@@ -368,6 +823,21 @@ impl HostShader {
             .unwrap_or(0);
         n.next_multiple_of(4)
     }
+}
+
+/// A dispatch of `(x, y, z)` groups as the host runs it: `(row, asked x, gx,
+/// gy, gz)`. Spread across z when `can_spread`, `x` > 65,535 and `z` == 1
+/// ([`USER_DISPATCH_SPREAD`]); else `row` 0 and the counts as asked (upstream
+/// VIctory pull request #2312's `spread_groups`).
+pub fn spread_groups(x: u32, y: u32, z: u32, can_spread: bool) -> (u32, u32, u32, u32, u32) {
+    if can_spread && x > 65_535 && z == 1 {
+        let rows = x.div_ceil(65_535);
+        if rows <= 65_535 {
+            let row = x.div_ceil(rows);
+            return (row, x, row, y, rows);
+        }
+    }
+    (0, x, x, y, z)
 }
 
 /// One dword of user data and the root parameter that fills it.
@@ -447,7 +917,7 @@ pub fn emit(
     // ([`ir::without_early_outs`]), which is what usually keeps the whole
     // body from being a block every lane runs.
     let stuck = match &original {
-        Ok((_, wave)) => *wave == Some(64),
+        Ok((_, wave, _)) => *wave == Some(64),
         Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
         Err(_) => false,
     };
@@ -456,15 +926,17 @@ pub fn emit(
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
-        let report = |what: &str, r: &Result<(HostShader, Option<u32>), ShaderError>| {
+        let report = |what: &str, r: &Result<(HostShader, Option<u32>, bool), ShaderError>| {
             if why {
                 match r {
-                    Ok((_, wave)) => eprintln!("WAVE64-RETRY {what}: wave {wave:?}"),
+                    Ok((_, wave, _)) => eprintln!("WAVE64-RETRY {what}: wave {wave:?}"),
                     Err(e) => eprintln!("WAVE64-RETRY {what}: {e}"),
                 }
             }
         };
-        let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        let done = |r: &Result<(HostShader, Option<u32>, bool), ShaderError>| {
+            matches!(r, Ok((_, wave, _)) if *wave != Some(64))
+        };
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
         let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
@@ -530,7 +1002,7 @@ pub fn emit(
                 let again = emit_program(c, native, p, st, io, res);
                 report(name, &again);
                 if done(&again) {
-                    return again.map(|(shader, _)| shader);
+                    return again.map(|(shader, _, _)| shader);
                 }
             }
         }
@@ -572,7 +1044,7 @@ pub fn emit(
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return again.map(|(shader, _, _)| shader);
                     }
                 }
                 // Still stopped where not every lane runs: the per-lane branches around
@@ -589,7 +1061,7 @@ pub fn emit(
                         let again = widen(c, native, base, why, driver_loop);
                         report("wave-wide branches", &again);
                         if done(&again) {
-                            return again.map(|(shader, _)| shader);
+                            return again.map(|(shader, _, _)| shader);
                         }
                     }
                 }
@@ -607,7 +1079,7 @@ pub fn emit(
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return local.map(|(shader, _, _)| shader);
                     }
                 }
             }
@@ -615,7 +1087,7 @@ pub fn emit(
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local.map(|(shader, _, _)| shader);
                 }
             }
         }
@@ -627,14 +1099,83 @@ pub fn emit(
                         let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                         report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
                         if done(&local) {
-                            return local.map(|(shader, _)| shader);
+                            return local.map(|(shader, _, _)| shader);
                         }
                     }
                 }
                 let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                 report("local waves (APPROXIMATE, any mask)", &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local.map(|(shader, _, _)| shader);
+                }
+            }
+        }
+    } else if matches!(&original, Ok((_, Some(64), _)))
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_rdna() != 0
+        && lower::host_max_wave() != 32
+        && {
+            let has_anyhit = matches!(&original, Ok((_, _, true)));
+            let lds_safe = matches!(
+                native.io,
+                crate::native::StageIo::Cs(cs)
+                    if cs.lds_bytes() == 0
+                        || cs.threads.iter().product::<u32>() <= 32
+                        || (rdna_opt_on()
+                            && lower::lds_barrier_safe(p, st, cs.threads.iter().product::<u32>()))
+            );
+            has_anyhit || (rdna_wave32() >= 2 && lds_safe)
+        }
+    {
+        // RDNA 4 Wave64 compute shader (lifted `AnyHit` or opt-in `VICTORY_RDNA_WAVE32=2`):
+        // attempt ONLY the exact barrier-free `wave_local` idiom Wave32 lowering (never
+        // approximate, never `LOCAL_ANY`, never `widen`/`split_lds` barriers). On failure,
+        // fall through and keep Wave64 cleanly.
+        let has_anyhit = matches!(&original, Ok((_, _, true)));
+        let strict_firstlane = !has_anyhit;
+        let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
+        let done = |r: &Result<(HostShader, Option<u32>, bool), ShaderError>| {
+            matches!(r, Ok((_, wave, _)) if *wave != Some(64))
+        };
+        let check_local = |p: &ir::Program, st: &structure::Structured, res: &resource::Resources| {
+            if strict_firstlane {
+                lower::wave_local_strict(p, st, res).is_ok()
+            } else {
+                lower::wave_local(p, st).is_ok()
+            }
+        };
+        if local_on && !exact_only {
+            if check_local(p, st, res) {
+                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                if done(&local) {
+                    return local.map(|(shader, _, _)| shader);
+                }
+            }
+            for alt in [ir::without_early_outs(p), ir::without_skips(p, false)]
+                .into_iter()
+                .flatten()
+            {
+                let Ok(alt_st) = structure::structure(&alt) else {
+                    continue;
+                };
+                if lower::wave_local(&alt, &alt_st).is_err() {
+                    continue;
+                }
+                let Ok(alt_io) = io::raise(&alt, native) else {
+                    continue;
+                };
+                let Ok(alt_res) = resource::track(&alt, &native.layout, native.stage, Some(&alt_st)) else {
+                    continue;
+                };
+                if strict_firstlane && lower::wave_local_strict(&alt, &alt_st, &alt_res).is_err() {
+                    continue;
+                }
+                let local = lower::with_local_waves(|| {
+                    emit_program(c, native, &alt, &alt_st, &alt_io, &alt_res)
+                });
+                if done(&local) {
+                    return local.map(|(shader, _, _)| shader);
                 }
             }
         }
@@ -656,7 +1197,7 @@ pub fn emit(
         }
         other => other,
     };
-    let supported = |(shader, wave): (HostShader, Option<u32>)| {
+    let supported = |(shader, wave, _): (HostShader, Option<u32>, bool)| {
         if wave == Some(64) && lower::host_max_wave() == 32 {
             Err(ShaderError::Unsupported {
                 offset: 0,
@@ -696,7 +1237,7 @@ fn widen(
     p: &ir::Program,
     why: bool,
     active_loop_only: bool,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<(HostShader, Option<u32>, bool), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
@@ -725,7 +1266,7 @@ fn widen(
         // every lane runs, whose blocks the lowering names too)
         let stuck = matches!(&r, Err(ShaderError::Unsupported { what, .. })
                 if lower::needs_every_lane(what) || *what == lower::LANE_MASK && !needs.is_empty())
-            || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
+            || matches!(&r, Ok((_, Some(64), _))) && !needs.is_empty();
         if !stuck {
             if why {
                 let order = ir::reverse_postorder(&p.blocks);
@@ -786,7 +1327,8 @@ fn widen(
     }
 }
 
-/// The translated program, and the wave size it requires of the host.
+/// The translated program, the wave size it requires of the host, and whether it
+/// contains a lifted `RayLoopKind::AnyHit` loop.
 fn emit_program(
     c: &Container,
     native: &NativeProgram,
@@ -794,7 +1336,7 @@ fn emit_program(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<(HostShader, Option<u32>, bool), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -820,11 +1362,19 @@ fn emit_program(
             _ => 0,
         };
     }
-    // (DexNom/VIctory 5f4c3df4.)
-    if native.stage == HwStage::Vs
-        && let Some(psv) = c.part(FourCC::PSV0)
-    {
-        vertex_output_interpolation(psv.data, &mut outputs)?;
+    // (DexNom/VIctory 5f4c3df4.) Read declared interpolation modes from PSV0 for
+    // vertex/mesh outputs and pixel inputs so floats packed beside integers keep
+    // their row's constant mode instead of failing DXIL row-uniformity validation.
+    if let Some(psv) = c.part(FourCC::PSV0) {
+        match native.stage {
+            HwStage::Vs | HwStage::Ms => {
+                signature_interpolation(psv.data, native.stage, &mut outputs)?;
+            }
+            HwStage::Ps => {
+                signature_interpolation(psv.data, native.stage, &mut inputs)?;
+            }
+            _ => {}
+        }
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -858,18 +1408,21 @@ fn emit_program(
         }
         _ => 0,
     };
-    let l = lower::lower(&lower::Parts {
-        native,
-        p,
-        st,
-        io,
-        res,
-        inputs,
-        outputs,
-        prims,
-        mesh_stride,
+    let l = with_native_rt_active(native_rt_selected(&c.digest), || {
+        lower::lower(&lower::Parts {
+            native,
+            p,
+            st,
+            io,
+            res,
+            inputs,
+            outputs,
+            prims,
+            mesh_stride,
+        })
     })?;
     let wave_size = l.wave_size;
+    let has_anyhit_loop = l.has_anyhit_loop;
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
@@ -891,19 +1444,22 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        half_views: l.half_views,
     };
-    Ok((shader, wave_size))
+    Ok((shader, wave_size, has_anyhit_loop))
 }
 
-/// The title's vertex output interpolation lives in PSV0. A float packed
-/// beside an integer can be explicitly constant, as can a float on its own.
-/// OSG1 supplies the physical rows and columns used to match both tables.
-fn vertex_output_interpolation(
+/// The title's signature interpolation modes live in PSV0 (vertex/mesh outputs,
+/// pixel inputs). A float packed beside an integer can be explicitly constant,
+/// as can a float on its own. ISG1/OSG1 supply the physical rows and columns
+/// used to match both tables.
+fn signature_interpolation(
     mut data: &[u8],
-    outputs: &mut [container::SigElement],
+    stage: HwStage,
+    target: &mut [container::SigElement],
 ) -> Result<(), ShaderError> {
     const TRUNCATED: ShaderError =
-        ShaderError::Malformed("truncated vertex pipeline validation data");
+        ShaderError::Malformed("truncated pipeline validation data");
     fn take<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8], ShaderError> {
         let (head, tail) = data.split_at_checked(len).ok_or(TRUNCATED)?;
         *data = tail;
@@ -912,11 +1468,27 @@ fn vertex_output_interpolation(
     fn size(data: &mut &[u8]) -> Result<usize, ShaderError> {
         Ok(u32::from_le_bytes(take(data, 4)?.try_into().unwrap()) as usize)
     }
+    let expected_stage = match stage {
+        HwStage::Ps => 0u8,
+        HwStage::Vs => 1,
+        HwStage::Ms => 13,
+        _ => return Ok(()),
+    };
     let info_size = size(&mut data)?;
     let info = take(&mut data, info_size)?;
     // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
     // these stage and signature count fields.
-    if info.len() < 36 || info[24] != 1 || info[29] == 0 {
+    if info.len() < 36 || info[24] != expected_stage {
+        return Ok(());
+    }
+    let nin = usize::from(info[28]);
+    let nout = usize::from(info[29]);
+    let (skip, take_count) = if stage == HwStage::Ps {
+        (0, nin)
+    } else {
+        (nin, nout)
+    };
+    if take_count == 0 {
         return Ok(());
     }
     let resources = size(&mut data)?;
@@ -932,28 +1504,41 @@ fn vertex_output_interpolation(
     if stride < 16 {
         return Err(TRUNCATED);
     }
-    let count = usize::from(info[28]) + usize::from(info[29]);
+    let nprim = if stage == HwStage::Ms {
+        usize::from(info[30])
+    } else {
+        0
+    };
+    let count = nin + nout + nprim;
     let elements = take(&mut data, count.checked_mul(stride).ok_or(TRUNCATED)?)?;
-    for record in elements.chunks_exact(stride).skip(usize::from(info[28])) {
+    for record in elements.chunks_exact(stride).skip(skip).take(take_count) {
         let packed = record[10];
         if packed & 0x40 == 0 {
             continue;
         }
         if record[13] > 7 {
-            return Err(ShaderError::Malformed("invalid vertex output interpolation"));
+            return Err(ShaderError::Malformed("invalid signature interpolation"));
         }
         let first = u32::from(record[9]);
         let rows = first..first + u32::from(record[8]);
-        for output in outputs.iter_mut().filter(|e| {
+        for elem in target.iter_mut().filter(|e| {
             e.row.is_some_and(|r| rows.contains(&r))
                 && e.col == ((packed >> 4) & 3)
                 && e.cols == (packed & 15)
                 && e.kind == record[11]
         }) {
-            output.interp = record[13];
+            elem.interp = record[13];
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn vertex_output_interpolation(
+    data: &[u8],
+    outputs: &mut [container::SigElement],
+) -> Result<(), ShaderError> {
+    signature_interpolation(data, HwStage::Vs, outputs)
 }
 
 /// The rows of an `ISG1`/`OSG1` part.
@@ -1057,7 +1642,7 @@ mod tests {
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.
     #[cfg(windows)]
-    fn dump_dxil(container: &[u8]) -> Option<String> {
+    pub(super) fn dump_dxil(container: &[u8]) -> Option<String> {
         let dxc = match std::env::var_os("VICTORY_PC_DXC") {
             Some(p) => std::path::PathBuf::from(p),
             None => super::validator::Validator::default_path()?.with_file_name("dxc.exe"),
@@ -1178,7 +1763,7 @@ mod tests {
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
-        assert_eq!(usual, 63, "the passes of the builds before the wide loads");
+        assert_eq!(usual, 127, "all passes including bit-exact wide loads");
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
@@ -1673,6 +2258,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1685,6 +2271,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2294,6 +2881,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            half_views: l.half_views,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2429,6 +3017,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                half_views: l.half_views,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -2576,6 +3165,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                half_views: l.half_views,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -2732,7 +3322,7 @@ mod barycentric_tests {
         3 << 25 | dst << 17 | b << 9 | (256 + a)
     }
 
-    fn element(name: &str, kind: u8, row: u32) -> SigElement {
+    pub(super) fn element(name: &str, kind: u8, row: u32) -> SigElement {
         SigElement {
             name: name.into(),
             index: 0,
@@ -2753,7 +3343,7 @@ mod barycentric_tests {
         pixel_with_inputs(words, input_addr, &[element("TEXCOORD", 0, 0)])
     }
 
-    fn pixel_with_inputs(words: &[u32], input_addr: u32, inputs: &[container::SigElement]) -> Result<HostShader, ShaderError> {
+    pub(super) fn pixel_with_inputs(words: &[u32], input_addr: u32, inputs: &[container::SigElement]) -> Result<HostShader, ShaderError> {
         let native = NativeProgram {
             stage: HwStage::Ps,
             wave64: false,
@@ -2833,6 +3423,29 @@ mod barycentric_tests {
         )
         .unwrap();
         validate(&shader);
+    }
+
+    #[test]
+    fn pixel_quad_swizzles_validate_and_dpp8_cannot_cross_quads() {
+        let [e0, e1] = exp_mrt0(3);
+        let swizzle = |instruction: [u32; 2]| {
+            let words = [
+                0xc808_0000, 0xc809_0001, // interpolate attr0.x into v2
+                instruction[0], instruction[1], e0, e1, 0xbf81_0000,
+            ];
+            pixel(&words, PERSP_CENTER)
+        };
+        for permutation in [0x00, 0x55, 0xaa, 0xff, 0xb1, 0x4e, 0x1b, 0xe4, 0x27] {
+            // ds_swizzle_b32 v3,v2 and v_mov_b32 v3,v2 quad_perm.
+            validate(&swizzle([0xd8d4_8000 | permutation, 0x0300_0002]).unwrap());
+            validate(&swizzle([0x7e06_02fa, 0xff00_0002 | permutation << 8]).unwrap());
+        }
+        // DPP8: different permutations in the two quads of an octet.
+        let selections = [3u32, 0, 2, 1, 4, 6, 5, 7];
+        let sel = selections.into_iter().enumerate().fold(0, |s, (i, n)| s | n << (3 * i));
+        let mov_dpp8 = |sel: u32| [0x7e06_02e9, (sel << 8) | 2];
+        validate(&swizzle(mov_dpp8(sel)).unwrap());
+        assert!(swizzle(mov_dpp8(sel ^ 4)).is_err(), "lane 0 now reads lane 7");
     }
 
     /// The translation's `SFI0` features and `ISG1` rows.
@@ -2992,6 +3605,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.
@@ -3177,5 +3791,250 @@ mod barycentric_tests {
         let [e0, e1] = exp_mrt0(4);
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
+    }
+
+    /// 16-bit vertex inputs (`f16` and `u16` in `ISG1`) load as 32-bit DXIL inputs
+    /// and convert to the console's low-16-bit VGPR representation.
+    #[test]
+    fn sixteen_bit_vertex_inputs_unpack_and_validate() {
+        use crate::native::{HwStage, NativeProgram, StageIo, Usage, VsInput};
+        // v4 holds row 0 ch 0 (f16), v5 holds row 1 ch 0 (u16).
+        // Convert f16 in v4 to f32 (v_cvt_f32_f16 v6, v4) and export pos0 = (v6, v5, 0, 1).
+        let words: [u32; 7] = [
+            0x7E0C_1704, // v_cvt_f32_f16 v6, v4 (VOP1 op=0x0b, src0=v4=0x104 -> 0x7E00_0000 | 6<<17 | 0x0b<<9 | 0x104 = 0x7E0C_1704)
+            0x7E0E_0280, // v_mov_b32 v7, 0
+            0x7E10_02F2, // v_mov_b32 v8, 1.0
+            0xF800_08CF, // exp pos0, v6, v5, v7, v8 done
+            0x0807_0506,
+            S_ENDPGM,
+            0xBF80_0000, // s_nop 0 (padding)
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 9,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Vs {
+                inputs: vec![
+                    VsInput {
+                        usage: Usage::Generic,
+                        row: 0,
+                        mask: 1,
+                        vgpr: 4,
+                    },
+                    VsInput {
+                        usage: Usage::Generic,
+                        row: 1,
+                        mask: 1,
+                        vgpr: 5,
+                    },
+                ],
+                outputs: vec![],
+            },
+            code: words[..6].iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let in0 = SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: true,
+        };
+        let in1 = SigElement {
+            name: "TEXCOORD".into(),
+            index: 1,
+            kind: 0,
+            comp: 5,
+            interp: 0,
+            row: Some(1),
+            col: 0,
+            cols: 1,
+            usage: 1,
+            half: true,
+        };
+        let mut isg1 = container::signature(&[in0, in1], true);
+        // Patch console ISG1 component types to raw 6 (f16) and 4 (u16).
+        isg1[8 + 16..8 + 20].copy_from_slice(&6u32.to_le_bytes());
+        isg1[8 + 32 + 16..8 + 32 + 20].copy_from_slice(&4u32.to_le_bytes());
+        let out0 = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let osg1 = container::signature(&[out0], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let shader = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        validate(&shader);
+        #[cfg(windows)]
+        if let Some(ir) = super::tests::dump_dxil(&shader.dxil) {
+            assert!(
+                ir.contains("dx.op.loadInput.f32") && ir.contains("dx.op.loadInput.i32"),
+                "expected 32-bit DXIL loads for half vertex inputs:\n{ir}"
+            );
+            assert!(
+                ir.contains("and i32") && ir.contains("65535"),
+                "expected 16-bit mask for u16 vertex input:\n{ir}"
+            );
+        }
+    }
+
+    /// `image_get_lod` on `Texture2DArray` (`dim=5`, `spatial=2`) must pass `undef`
+    /// for `coord2` in `dx.op.calculateLOD.f32`, not the array slice coordinate.
+    #[test]
+    fn array_texture_calculate_lod_passes_undef_for_slice_coord() {
+        use crate::native::{
+            HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+        };
+        // s[4..11] = Texture2DArray SRV (loaded from descriptor table at s2),
+        // s[12..15] = sampler (loaded from sampler table at s0).
+        let [e0, e1] = exp_mrt0(2);
+        let words: [u32; 11] = [
+            0xBE81_0380, // s_mov_b32 s1, 0
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xF40C_0101, // s_load_dwordx8 s[4:11], s[2:3], 0x0 (soffset=NULL)
+            0xFA00_0000,
+            0xF408_0300, // s_load_dwordx4 s[12:15], s[0:1], 0x0 (soffset=NULL)
+            0xFA00_0000,
+            0xF180_0128, // image_get_lod v2, v[0:2], s[4:11], s[12:15] dmask:0x1 dim:2d_array
+            0x0061_0200,
+            e0,
+            e1,
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 2,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 1,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 2,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Sampler,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 1,
+                },
+            ],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: PERSP_CENTER | (1 << 8),
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let pos = element("SV_Position", 3, 0);
+        let target = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let isg1 = container::signature(&[pos], true);
+        let osg1 = container::signature(&[target], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let shader = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        validate(&shader);
+        #[cfg(windows)]
+        if let Some(ir) = super::tests::dump_dxil(&shader.dxil) {
+            assert!(
+                ir.contains("dx.op.calculateLOD.f32") && ir.contains("float undef, i1 true"),
+                "expected undef coord2 in calculateLOD.f32:\n{ir}"
+            );
+        }
+    }
+
+    /// Divergent `s_wqm_b32` (`Atom::Quad`) in a pixel shader lowers to exact 2x2
+    /// quad-OR (`dx.op.quadOp.i32` across X and Y) rather than unconditional `true`.
+    #[test]
+    fn divergent_wqm_emits_exact_quad_op_mask() {
+        // v0 = SV_Position.x; compare v0 > 0.5 into vcc_lo, expand via s_wqm_b32 exec_lo, vcc_lo,
+        // write v2 = 1.0 under the WQM guard, restore exec, export v2.
+        let [e0, e1] = exp_mrt0(2);
+        let words: [u32; 9] = [
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0xBE80_037E, // s_mov_b32 s0, exec_lo
+            0x7D88_00F0, // v_cmp_gt_f32 vcc_lo, 0.5, v0 (VOPC op=0x04 -> 0x7C00_0000 | 0x04<<17 | 0x00<<9 | 0xF0 = 0x7C08_00F0? Use v_cmp_lt_f32 vcc_lo, v0, 0.5: op=1)
+            0xBEFE_096A, // s_wqm_b32 exec_lo, vcc_lo
+            0x7E04_02F2, // v_mov_b32 v2, 1.0 (guarded by WQM)
+            0xBEFE_0300, // s_mov_b32 exec_lo, s0
+            e0,
+            e1,
+            S_ENDPGM,
+        ];
+        // VOPC v_cmp_lt_f32_e32 vcc_lo, 0.5 (0xF0), v0: op=0x01, vsrc1=0, src0=0xF0
+        // Encoding: 0111110 (0x7C) | op(8)<<17 | vsrc1(8)<<9 | src0(9)
+        let mut w = words;
+        w[2] = 0x7C00_0000 | (0x01 << 17) | (0 << 9) | 0xF0;
+        let shader = pixel_with_inputs(&w, 1 << 8, &[element("SV_Position", 3, 0)]).unwrap();
+        let (features, _) = parts(&shader);
+        assert_ne!(features & 0x4000, 0, "expected WAVE_OPS feature bit for quadOp");
+        validate(&shader);
+        #[cfg(windows)]
+        if let Some(ir) = super::tests::dump_dxil(&shader.dxil) {
+            assert!(
+                ir.contains("dx.op.quadOp.i32(i32 123") && ir.contains("i8 0") && ir.contains("i8 1"),
+                "expected exact quadOp ReadAcrossX + ReadAcrossY for Atom::Quad:\n{ir}"
+            );
+        }
     }
 }

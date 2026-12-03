@@ -637,7 +637,6 @@ dependencies = [
  "clap",
  "memchr",
  "victory-core",
- "victory-formats",
  "victory-game",
  "victory-hle",
  "victory-loader",
@@ -676,7 +675,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
- "cc",
  "tempfile",
  "tracing",
  "victory-formats",

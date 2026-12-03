@@ -11,17 +11,20 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Condvar, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT,
+    MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE,
+    ResetWriteWatch, SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2,
+    VirtualFree, VirtualProtect, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -67,6 +70,327 @@ const GRAPHICS: u64 = 3;
 const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
+/// `VirtualFree` flag to join adjacent placeholders back into one.
+const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+/// Host 4 KiB page granularity for private virtual allocations.
+const HOST_PAGE: usize = 4096;
+
+/// Monotonic generation bumped on every view map/unmap, private virtual
+/// allocation/decommit/release, and section teardown.
+static MAPPING_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn bump_generation() -> u64 {
+    MAPPING_GEN.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Current mapping generation counter (lock-free snapshot).
+pub fn mapping_generation() -> u64 {
+    MAPPING_GEN.load(Ordering::Acquire)
+}
+
+/// A maximal contiguous stretch of mapped physical-page views backed by one
+/// section at contiguous section offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MappedStretch {
+    pub base: usize,
+    pub len: usize,
+    pub section: usize,
+    pub section_offset: u64,
+    pub committed_section: bool,
+    pub generation: u64,
+}
+
+/// A tracked non-placeholder private virtual allocation from `XMemVirtualAlloc`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrivateRegion {
+    pub base: usize,
+    pub len: usize,
+    pub committed: bool,
+    pub write_watched: bool,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrivateRegionEntry {
+    len: usize,
+    alloc_base: usize,
+    committed: bool,
+    write_watched: bool,
+}
+
+/// Tracked committed private virtual bytes owned by the title.
+static TRACKED_VIRTUAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Tracked live 64 KiB physical pages allocated by the title.
+static TRACKED_PHYSICAL_PAGES: AtomicUsize = AtomicUsize::new(0);
+/// Tracked live non-32-bit `XMemAllocDefault` heap bytes.
+static TRACKED_HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Tracked non-placeholder `XMemVirtualAlloc` regions, keyed by range base.
+static PRIVATE_REGIONS: LazyLock<RwLock<BTreeMap<usize, PrivateRegionEntry>>> =
+    LazyLock::new(Default::default);
+
+fn sync_tracked_virtual_bytes(regions: &BTreeMap<usize, PrivateRegionEntry>) {
+    let total: usize = regions
+        .values()
+        .filter(|e| e.committed)
+        .map(|e| e.len)
+        .sum();
+    TRACKED_VIRTUAL_BYTES.store(total, Ordering::Relaxed);
+}
+
+fn clear_private_overlaps(
+    regions: &mut BTreeMap<usize, PrivateRegionEntry>,
+    start: usize,
+    end: usize,
+) {
+    if start >= end {
+        return;
+    }
+    let first = regions
+        .range(..=start)
+        .next_back()
+        .filter(|(base, e)| **base + e.len > start)
+        .map(|(&base, _)| base);
+    let hit: Vec<usize> = first
+        .into_iter()
+        .chain(regions.range(start + 1..end).map(|(&base, _)| base))
+        .collect();
+    for base in hit {
+        let Some(entry) = regions.remove(&base) else {
+            continue;
+        };
+        let eend = base + entry.len;
+        if base < start {
+            regions.insert(base, PrivateRegionEntry { len: start - base, ..entry });
+        }
+        if eend > end {
+            regions.insert(end, PrivateRegionEntry { len: eend - end, ..entry });
+        }
+    }
+}
+
+fn coalesce_private_reservation(
+    regions: &mut BTreeMap<usize, PrivateRegionEntry>,
+    alloc_base: usize,
+) {
+    let entries: Vec<(usize, PrivateRegionEntry)> = regions
+        .range(alloc_base..)
+        .take_while(|(_, e)| e.alloc_base == alloc_base)
+        .map(|(&k, &v)| (k, v))
+        .collect();
+    if entries.len() < 2 {
+        return;
+    }
+    let mut prev_base = entries[0].0;
+    let mut prev = entries[0].1;
+    for (base, entry) in entries.into_iter().skip(1) {
+        if prev_base + prev.len == base
+            && prev.committed == entry.committed
+            && prev.write_watched == entry.write_watched
+        {
+            prev.len += entry.len;
+            regions.remove(&base);
+            if let Some(slot) = regions.get_mut(&prev_base) {
+                slot.len = prev.len;
+            }
+        } else {
+            prev_base = base;
+            prev = entry;
+        }
+    }
+}
+
+fn set_private_committed(
+    regions: &mut BTreeMap<usize, PrivateRegionEntry>,
+    start: usize,
+    end: usize,
+    committed: bool,
+) -> bool {
+    if start >= end {
+        return false;
+    }
+    let first = regions
+        .range(..=start)
+        .next_back()
+        .filter(|(base, e)| **base + e.len > start)
+        .map(|(&base, _)| base);
+    let hit: Vec<usize> = first
+        .into_iter()
+        .chain(regions.range(start + 1..end).map(|(&base, _)| base))
+        .collect();
+    if hit.is_empty() {
+        return false;
+    }
+    let mut alloc_bases: Vec<usize> = Vec::new();
+    for base in hit {
+        let Some(entry) = regions.remove(&base) else {
+            continue;
+        };
+        if !alloc_bases.contains(&entry.alloc_base) {
+            alloc_bases.push(entry.alloc_base);
+        }
+        let eend = base + entry.len;
+        if base < start {
+            regions.insert(base, PrivateRegionEntry { len: start - base, ..entry });
+        }
+        let mid_start = base.max(start);
+        let mid_end = eend.min(end);
+        regions.insert(
+            mid_start,
+            PrivateRegionEntry {
+                len: mid_end - mid_start,
+                committed,
+                ..entry
+            },
+        );
+        if eend > end {
+            regions.insert(end, PrivateRegionEntry { len: eend - end, ..entry });
+        }
+    }
+    for alloc_base in alloc_bases {
+        coalesce_private_reservation(regions, alloc_base);
+    }
+    true
+}
+
+fn private_region_alloc(requested_base: usize, at: usize, size: usize, kind: u32) {
+    let actual_end = if requested_base == 0 {
+        at.saturating_add(size.checked_next_multiple_of(HOST_PAGE).unwrap_or(size))
+    } else {
+        requested_base
+            .saturating_add(size)
+            .checked_next_multiple_of(HOST_PAGE)
+            .unwrap_or(usize::MAX)
+    };
+    let actual_len = actual_end.saturating_sub(at);
+    if actual_len == 0 {
+        return;
+    }
+    let committed = kind & MEM_COMMIT != 0;
+    let write_watched = kind & MEM_WRITE_WATCH != 0;
+    let mut regions = PRIVATE_REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    if kind & MEM_RESERVE != 0 {
+        clear_private_overlaps(&mut regions, at, actual_end);
+        regions.insert(
+            at,
+            PrivateRegionEntry {
+                len: actual_len,
+                alloc_base: at,
+                committed,
+                write_watched,
+            },
+        );
+    } else if committed && !set_private_committed(&mut regions, at, actual_end, true) {
+        regions.insert(
+            at,
+            PrivateRegionEntry {
+                len: actual_len,
+                alloc_base: at,
+                committed: true,
+                write_watched: false,
+            },
+        );
+    }
+    sync_tracked_virtual_bytes(&regions);
+    bump_generation();
+}
+
+fn private_region_free(address: usize, size: usize, kind: u32) {
+    let mut regions = PRIVATE_REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    if kind & MEM_RELEASE != 0 {
+        let keys: Vec<usize> = regions
+            .range(address..)
+            .take_while(|(_, e)| e.alloc_base == address)
+            .map(|(&k, _)| k)
+            .collect();
+        for k in keys {
+            regions.remove(&k);
+        }
+    } else if kind & MEM_DECOMMIT != 0 {
+        if size == 0 {
+            let keys: Vec<usize> = regions
+                .range(address..)
+                .take_while(|(_, e)| e.alloc_base == address)
+                .map(|(&k, _)| k)
+                .collect();
+            for k in keys {
+                if let Some(entry) = regions.get_mut(&k) {
+                    entry.committed = false;
+                }
+            }
+            coalesce_private_reservation(&mut regions, address);
+        } else {
+            let start = address & !(HOST_PAGE - 1);
+            let end = address
+                .saturating_add(size)
+                .checked_next_multiple_of(HOST_PAGE)
+                .unwrap_or(usize::MAX);
+            set_private_committed(&mut regions, start, end, false);
+        }
+    }
+    sync_tracked_virtual_bytes(&regions);
+    bump_generation();
+}
+
+fn private_region_in(
+    regions: &BTreeMap<usize, PrivateRegionEntry>,
+    at: usize,
+    req_end: usize,
+) -> Option<(usize, usize, bool, bool)> {
+    let (&first_base, &first) = regions.range(..=at).next_back()?;
+    let first_end = first_base.checked_add(first.len)?;
+    if at >= first_end {
+        return None;
+    }
+    if req_end <= first_end {
+        return Some((first_base, first.len, first.committed, first.write_watched));
+    }
+    let mut span_base = first_base;
+    for (&ebase, &entry) in regions.range(..first_base).rev() {
+        if entry.alloc_base != first.alloc_base || ebase + entry.len != span_base {
+            break;
+        }
+        span_base = ebase;
+    }
+    let mut span_end = first_end;
+    let mut all_committed = first.committed;
+    let mut all_watched = first.write_watched;
+    for (&ebase, &entry) in regions.range(first_base + 1..) {
+        if entry.alloc_base != first.alloc_base || ebase != span_end {
+            break;
+        }
+        span_end = ebase.checked_add(entry.len)?;
+        all_committed &= entry.committed;
+        all_watched &= entry.write_watched;
+    }
+    (req_end <= span_end).then_some((span_base, span_end - span_base, all_committed, all_watched))
+}
+
+/// Finds the tracked private allocation containing `[at, at + len)`.
+pub fn query_private_region(at: usize, len: usize) -> Option<PrivateRegion> {
+    if len == 0 {
+        return None;
+    }
+    let req_end = at.checked_add(len)?;
+    for _ in 0..2 {
+        let gen_before = mapping_generation();
+        let found = {
+            let regions = PRIVATE_REGIONS.read().unwrap_or_else(|e| e.into_inner());
+            private_region_in(&regions, at, req_end)
+        };
+        let gen_after = mapping_generation();
+        if gen_before == gen_after {
+            return found.map(|(base, len, committed, write_watched)| PrivateRegion {
+                base,
+                len,
+                committed,
+                write_watched,
+                generation: gen_after,
+            });
+        }
+    }
+    None
+}
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
@@ -84,6 +408,112 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// Maximum single allocation eligible for the `XMemVirtualAlloc` freelist.
+const RECYCLE_MAX_ALLOC: usize = 16 * MIB;
+/// Default total bytes retained in the `XMemVirtualAlloc` freelist (`VICTORY_XMEM_RECYCLE_MB`).
+const DEFAULT_RECYCLE_POOL_MB: usize = 64;
+/// Maximum cached blocks per `(alloc_size, align, lowest, highest)` class.
+const RECYCLE_BUCKET_CAP: usize = 8;
+
+fn recycle_max_bytes() -> usize {
+    static MAX: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("VICTORY_XMEM_RECYCLE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_RECYCLE_POOL_MB)
+            .saturating_mul(MIB)
+    });
+    *MAX
+}
+
+/// Rounds `size` up to a tight 64 KiB-aligned size class (`<= 25%` slack).
+fn recycle_class_size(size: usize) -> usize {
+    let min = size.next_multiple_of(PAGE);
+    if min <= 256 * 1024 {
+        min.next_power_of_two().max(PAGE)
+    } else {
+        let step = (min.next_power_of_two() >> 3).max(PAGE);
+        min.next_multiple_of(step)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RecycleKey {
+    alloc_size: usize,
+    align: usize,
+    lowest: usize,
+    highest: usize,
+}
+
+#[derive(Default)]
+struct VirtualFreelist {
+    /// Live allocations eligible to return to `buckets` on `MEM_RELEASE`.
+    live: HashMap<usize, RecycleKey>,
+    /// Cached committed `MEM_WRITE_WATCH` blocks ready for zero-filled reuse.
+    buckets: HashMap<RecycleKey, Vec<usize>>,
+    pooled_bytes: usize,
+}
+
+static VIRTUAL_FREELIST: LazyLock<Mutex<VirtualFreelist>> = LazyLock::new(Default::default);
+
+fn take_recycled_virtual(key: RecycleKey) -> Option<usize> {
+    let mut fl = VIRTUAL_FREELIST.lock().unwrap_or_else(|e| e.into_inner());
+    let bucket = fl.buckets.get_mut(&key)?;
+    let at = bucket.pop()?;
+    if bucket.is_empty() {
+        fl.buckets.remove(&key);
+    }
+    fl.pooled_bytes = fl.pooled_bytes.saturating_sub(key.alloc_size);
+    fl.live.insert(at, key);
+    Some(at)
+}
+
+fn note_recyclable_virtual(at: usize, key: RecycleKey) {
+    let mut fl = VIRTUAL_FREELIST.lock().unwrap_or_else(|e| e.into_inner());
+    fl.live.insert(at, key);
+}
+
+fn untrack_recyclable_range(at: usize, size: usize) {
+    let mut fl = VIRTUAL_FREELIST.lock().unwrap_or_else(|e| e.into_inner());
+    if fl.live.is_empty() {
+        return;
+    }
+    if fl.live.remove(&at).is_some() {
+        return;
+    }
+    let end = at.saturating_add(size.max(1));
+    fl.live.retain(|&base, key| end <= base || at >= base.saturating_add(key.alloc_size));
+}
+
+/// Attempts to return a `MEM_RELEASE` allocation to the freelist. Returns `true`
+/// if retained (caller skips `VirtualFree`), `false` to release to the OS.
+fn try_recycle_virtual_release(at: usize) -> Option<usize> {
+    let max_bytes = recycle_max_bytes();
+    let key = {
+        let mut fl = VIRTUAL_FREELIST.lock().unwrap_or_else(|e| e.into_inner());
+        fl.live.remove(&at)?
+    };
+    if max_bytes == 0 || key.alloc_size > max_bytes {
+        return None;
+    }
+    // Restore PAGE_READWRITE before pooling; fails (e.g. error 87) if pinned.
+    let mut old = 0;
+    // SAFETY: live VirtualAlloc2 reservation owned by this process.
+    if unsafe { VirtualProtect(at as *const c_void, key.alloc_size, PAGE_READWRITE, &mut old) } == 0
+    {
+        return None;
+    }
+    let mut fl = VIRTUAL_FREELIST.lock().unwrap_or_else(|e| e.into_inner());
+    let bucket_len = fl.buckets.get(&key).map_or(0, Vec::len);
+    if bucket_len >= RECYCLE_BUCKET_CAP || fl.pooled_bytes.saturating_add(key.alloc_size) > max_bytes
+    {
+        return None;
+    }
+    fl.pooled_bytes += key.alloc_size;
+    fl.buckets.entry(key).or_default().push(at);
+    Some(key.alloc_size)
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -92,14 +522,15 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let (lowest, highest) = address_range(flags);
+    let align = if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
+        2 * MIB
+    } else {
+        0
+    };
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
-        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
-            2 * MIB
-        } else {
-            0
-        },
+        Alignment: align,
     };
     let asked = protect;
     let mut protect = match protect & HOST_PROTECTION {
@@ -137,13 +568,46 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    let recyclable = constrained
+        && !placeholder
+        && kind & MEM_RESERVE_PLACEHOLDER == 0
+        && kind & MEM_COMMIT != 0
+        && protect == PAGE_READWRITE
+        && size > 0
+        && size <= RECYCLE_MAX_ALLOC
+        && recycle_max_bytes() > 0;
+    let recycle_key = recyclable.then(|| RecycleKey {
+        alloc_size: recycle_class_size(size),
+        align,
+        lowest,
+        highest,
+    });
+    if let Some(key) = recycle_key
+        && let Some(at) = take_recycled_virtual(key)
+    {
+        // Zero-fill and reset write-watch so the reused block matches a fresh
+        // `VirtualAlloc2(MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH)` region.
+        // SAFETY: committed PAGE_READWRITE region of `key.alloc_size` bytes.
+        unsafe {
+            (at as *mut u8).write_bytes(0, key.alloc_size);
+            ResetWriteWatch(at as *const c_void, key.alloc_size);
+        }
+        private_region_alloc(0, at, size, kind);
+        victory_gpu::title_memory_allocated(at, size);
+        #[cfg(feature = "diagnostics")]
+        note_protection(asked, kind, flags, at, size);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = asked;
+        return at as *mut c_void;
+    }
+    let alloc_size = recycle_key.map_or(size, |k| k.alloc_size);
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
     let at = unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
-            size,
+            alloc_size,
             kind,
             protect,
             if constrained {
@@ -157,7 +621,7 @@ pub extern "system" fn XMemVirtualAlloc(
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
-            commit_refused(size, "virtual memory", error);
+            commit_refused(alloc_size, "virtual memory", error);
         } else {
             tracing::warn!(
                 size,
@@ -178,15 +642,28 @@ pub extern "system" fn XMemVirtualAlloc(
         );
     }
     if !at.is_null() && !placeholder {
+        if let Some(key) = recycle_key {
+            note_recyclable_virtual(at as usize, key);
+        }
+        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
+            private_region_alloc(base as usize, at as usize, size, kind);
+        }
         victory_gpu::title_memory_allocated(at as usize, size);
     }
-    // (the title asks for its 32-bit heap with kind 0x42000,
+    // (The title asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
-    if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
-        LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
+    if !at.is_null() && constrained && kind & MEM_COMMIT == 0 {
+        if flags & ADDRESS_32BIT != 0 {
+            LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
+        } else if kind & MEM_RESERVE_PLACEHOLDER != 0 {
+            HIGH_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
+        }
     }
+    #[cfg(feature = "diagnostics")]
     note_protection(asked, kind, flags, at as usize, size);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = asked;
     at
 }
 
@@ -195,6 +672,7 @@ pub extern "system" fn XMemVirtualAlloc(
 /// write-combined, 0x800 and on the GPU's): said for the 1st, 2nd, 4th.. time of
 /// each, with how much so far. (For placing it: memory the CPU reaches
 /// uncached or write-combined is memory it does not read.)
+#[cfg(feature = "diagnostics")]
 fn note_protection(protect: u32, kind: u32, flags: u64, at: usize, size: usize) {
     type Seen = std::collections::HashMap<(u32, u32, u64), (u64, usize)>;
     static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
@@ -353,6 +831,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
+        TRACKED_HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         user.cast()
     }
 }
@@ -366,11 +845,14 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            title_virtual_free(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        let _ = TRACKED_HEAP_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(size))
+        });
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -390,43 +872,275 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
+/// Sliding host-VA window chunk size (`16 MiB` = 256 × 64 KiB pages).
+const WINDOW_CHUNK_PAGES: usize = 256;
+/// Default total bytes of cached host-VA sliding windows (`VICTORY_SECTION_WINDOW_MB`).
+const DEFAULT_WINDOW_CACHE_MB: usize = 512;
+
+fn window_cache_max_bytes() -> usize {
+    static MAX: LazyLock<usize> = LazyLock::new(|| {
+        if std::env::var_os("VICTORY_SECTION_WINDOW").is_some_and(|v| v == "0") {
+            return 0;
+        }
+        std::env::var("VICTORY_SECTION_WINDOW_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_WINDOW_CACHE_MB)
+            .saturating_mul(MIB)
+    });
+    *MAX
+}
+
+static NEXT_SECTION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A mapped sliding host-VA view of one `<= 16 MiB` chunk of a section.
+/// Unmaps only when both the LRU cache and every active [`WindowGuard`] drop it.
+struct MappedChunk {
+    base: usize,
+    len: usize,
+}
+
+impl Drop for MappedChunk {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        if self.base != 0 {
+            // SAFETY: our own MapViewOfFile view; Arc guarantees no live
+            // WindowGuard or cache entry still points into it.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.base as *mut c_void,
+                })
+            };
+        }
+    }
+}
+
+/// Safe guard keeping a sliding section window chunk mapped while the caller
+/// reads or writes `[at, at + len)`.
+pub(crate) struct WindowGuard {
+    at: usize,
+    len: usize,
+    _chunk: Arc<MappedChunk>,
+}
+
+impl WindowGuard {
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: committed bytes inside `_chunk`, kept mapped while `self` lives.
+        unsafe { std::slice::from_raw_parts_mut(self.at as *mut u8, self.len) }
+    }
+
+    #[cfg(test)]
+    fn addr(&self) -> usize {
+        self.at
+    }
+}
+
+struct WindowCacheEntry {
+    chunk: Arc<MappedChunk>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct WindowCache {
+    entries: HashMap<(u64, usize), WindowCacheEntry>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+static WINDOW_CACHE: LazyLock<Mutex<WindowCache>> = LazyLock::new(Default::default);
+
+fn window_cache_get(section_id: u64, chunk_idx: usize) -> Option<Arc<MappedChunk>> {
+    let mut cache = WINDOW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.tick = cache.tick.wrapping_add(1);
+    let tick = cache.tick;
+    let entry = cache.entries.get_mut(&(section_id, chunk_idx))?;
+    entry.last_used = tick;
+    Some(entry.chunk.clone())
+}
+
+fn window_cache_insert(
+    section_id: u64,
+    chunk_idx: usize,
+    chunk: Arc<MappedChunk>,
+    max_bytes: usize,
+) -> Arc<MappedChunk> {
+    let mut to_drop: Vec<Arc<MappedChunk>> = Vec::new();
+    let kept = {
+        let mut cache = WINDOW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.tick = cache.tick.wrapping_add(1);
+        let tick = cache.tick;
+        let key = (section_id, chunk_idx);
+        if let Some(existing) = cache.entries.get_mut(&key) {
+            existing.last_used = tick;
+            let winner = existing.chunk.clone();
+            to_drop.push(chunk);
+            winner
+        } else {
+            let chunk_len = chunk.len;
+            cache.total_bytes += chunk_len;
+            cache.entries.insert(
+                key,
+                WindowCacheEntry {
+                    chunk: chunk.clone(),
+                    last_used: tick,
+                },
+            );
+            while cache.total_bytes > max_bytes && cache.entries.len() > 1 {
+                let victim = cache
+                    .entries
+                    .iter()
+                    .filter(|&(&k, _)| k != key)
+                    .min_by_key(|(_, e)| e.last_used)
+                    .map(|(&k, _)| k);
+                let Some(victim_key) = victim else {
+                    break;
+                };
+                if let Some(removed) = cache.entries.remove(&victim_key) {
+                    cache.total_bytes = cache.total_bytes.saturating_sub(removed.chunk.len);
+                    to_drop.push(removed.chunk);
+                }
+            }
+            chunk
+        }
+    };
+    // Drop evicted / duplicate views outside `WINDOW_CACHE` lock so
+    // `UnmapViewOfFile` never blocks other workers.
+    drop(to_drop);
+    kept
+}
+
+fn window_cache_evict_section(section_id: u64) {
+    let mut to_drop: Vec<Arc<MappedChunk>> = Vec::new();
+    {
+        let mut cache = WINDOW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<(u64, usize)> = cache
+            .entries
+            .keys()
+            .copied()
+            .filter(|&(sid, _)| sid == section_id)
+            .collect();
+        for key in keys {
+            if let Some(removed) = cache.entries.remove(&key) {
+                cache.total_bytes = cache.total_bytes.saturating_sub(removed.chunk.len);
+                to_drop.push(removed.chunk);
+            }
+        }
+    }
+    drop(to_drop);
+}
+
 struct Section {
+    id: u64,
     handle: HANDLE,
     pages: usize,
-    /// A view of the whole section, kept ([`Section::window`]); 0 if the
-    /// host gave none.
-    window: std::sync::OnceLock<usize>,
-    /// A bit per page: committed, as far as [`Section::window`] asked.
+    /// Whether the section was created with `SEC_COMMIT` (all pages committed).
+    sec_committed: bool,
+    /// Bytes reserved from [`COMMITTED_SECTION_BYTES`] for this section (released on drop).
+    budget_bytes: usize,
+    /// A bit per page: committed, as far as [`Section::window`] asked (also
+    /// marks pages touched for [`arrange`]).
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Monotonic word cursor skipping leading `u64::MAX` words in [`find_fresh_run`].
+    fresh_word: std::sync::atomic::AtomicUsize,
+    /// Reverse map `slice_index -> page_number` (`0` when freed), maintained
+    /// under [`PAGES`] write lock so `arrange`/`arrange_fresh_run` swap in O(1).
+    owners: Box<[std::sync::atomic::AtomicUsize]>,
 }
 
 impl Section {
-    /// Where bytes of `n` pages from page `index` on can be written,
-    /// whether or not the pages are mapped anywhere, committed.
+    fn new(
+        handle: HANDLE,
+        pages: usize,
+        first_page: usize,
+        sec_committed: bool,
+        budget_bytes: usize,
+    ) -> Section {
+        Section {
+            id: NEXT_SECTION_ID.fetch_add(1, Ordering::Relaxed),
+            handle,
+            pages,
+            sec_committed,
+            budget_bytes,
+            committed: (0..pages.div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            fresh_word: std::sync::atomic::AtomicUsize::new(0),
+            owners: (0..pages)
+                .map(|k| {
+                    std::sync::atomic::AtomicUsize::new(if first_page == 0 {
+                        0
+                    } else {
+                        first_page + k * FRAMES
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// Bounded, evictable `<= 16 MiB` sliding view covering `n` pages from
+    /// `index` on, committed and kept mapped by the returned [`WindowGuard`].
     ///
-    /// Every DirectStorage write mapped a view of its pages, committed it,
-    /// faulted each of its 4 KiB pages in and unmapped it again, all of it
-    /// under the process's one address-space lock, with 24 workers, the
-    /// title's own mapping calls (about 100,000 views of one page) and our
-    /// guards asking for the same lock. One view of the section, kept,
-    /// costs that once per page.
-    /// `VICTORY_SECTION_WINDOW=0`: a view for each write, as before.
-    fn window(&self, index: usize, n: usize) -> Option<usize> {
+    /// Returns `None` when disabled (`VICTORY_SECTION_WINDOW=0` or
+    /// `VICTORY_SECTION_WINDOW_MB=0`), when a run straddles a 16 MiB chunk
+    /// boundary, or on host failure — callers fall back to a one-shot [`View`].
+    fn window(&self, index: usize, n: usize) -> Option<WindowGuard> {
         use std::sync::atomic::Ordering;
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
-        static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
-        if !*ON || index + n > self.pages {
+        let max_bytes = window_cache_max_bytes();
+        if max_bytes == 0 || n == 0 || index.checked_add(n).is_none_or(|end| end > self.pages) {
             return None;
         }
-        let base = *self.window.get_or_init(|| {
-            // SAFETY: the whole of a section we own.
-            unsafe { MapViewOfFile(self.handle, FILE_MAP_WRITE, 0, 0, self.pages * PAGE) }.Value as usize
-        });
-        if base == 0 {
+        let chunk_idx = index / WINDOW_CHUNK_PAGES;
+        let end_chunk_idx = (index + n - 1) / WINDOW_CHUNK_PAGES;
+        if chunk_idx != end_chunk_idx {
             return None;
         }
-        let missing = |page: usize| self.committed[page / 64].load(Ordering::Acquire) >> (page % 64) & 1 == 0;
+        let chunk_start = chunk_idx * WINDOW_CHUNK_PAGES;
+        let chunk_pages = (self.pages - chunk_start).min(WINDOW_CHUNK_PAGES);
+        let chunk_bytes = chunk_pages * PAGE;
+        let chunk = match window_cache_get(self.id, chunk_idx) {
+            Some(chunk) => chunk,
+            None => {
+                let byte_offset = (chunk_start * PAGE) as u64;
+                // SAFETY: bounded chunk inside a section handle we own.
+                let base = unsafe {
+                    MapViewOfFile(
+                        self.handle,
+                        FILE_MAP_WRITE,
+                        (byte_offset >> 32) as u32,
+                        byte_offset as u32,
+                        chunk_bytes,
+                    )
+                }
+                .Value as usize;
+                if base == 0 {
+                    return None;
+                }
+                let mapped = Arc::new(MappedChunk {
+                    base,
+                    len: chunk_bytes,
+                });
+                window_cache_insert(self.id, chunk_idx, mapped, max_bytes)
+            }
+        };
+        let within_chunk = (index - chunk_start) * PAGE;
+        if self.sec_committed {
+            // Pages are already committed by the section; still mark them
+            // touched so `arrange` never swaps written slices.
+            for p in index..index + n {
+                let bit = 1u64 << (p % 64);
+                if self.committed[p / 64].load(Ordering::Relaxed) & bit == 0 {
+                    self.committed[p / 64].fetch_or(bit, Ordering::AcqRel);
+                }
+            }
+            return Some(WindowGuard {
+                at: chunk.base + within_chunk,
+                len: n * PAGE,
+                _chunk: chunk,
+            });
+        }
+        let missing =
+            |page: usize| self.committed[page / 64].load(Ordering::Acquire) >> (page % 64) & 1 == 0;
         let mut page = index;
         while page < index + n {
             if !missing(page) {
@@ -437,7 +1151,7 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !commit(base + page * PAGE, run * PAGE) {
+            if !commit(chunk.base + (page - chunk_start) * PAGE, run * PAGE) {
                 return None;
             }
             for p in page..page + run {
@@ -445,7 +1159,11 @@ impl Section {
             }
             page += run;
         }
-        Some(base + index * PAGE)
+        Some(WindowGuard {
+            at: chunk.base + within_chunk,
+            len: n * PAGE,
+            _chunk: chunk,
+        })
     }
 }
 
@@ -455,7 +1173,18 @@ impl Section {
     fn commit_shown(&self, index: usize, base: usize, len: usize) -> bool {
         use std::sync::atomic::Ordering;
         let pages = index..(index + len / PAGE).min(self.pages);
-        let bit = |p: usize| (&self.committed[p / 64], 1 << (p % 64));
+        let bit = |p: usize| (&self.committed[p / 64], 1u64 << (p % 64));
+        if self.sec_committed {
+            // Pages are already committed by the section; still mark them
+            // touched so `arrange` never swaps mapped slices.
+            for p in pages {
+                let (word, bit) = bit(p);
+                if word.load(Ordering::Relaxed) & bit == 0 {
+                    word.fetch_or(bit, Ordering::AcqRel);
+                }
+            }
+            return true;
+        }
         let done = || {
             pages.clone().all(|p| {
                 let (word, bit) = bit(p);
@@ -483,17 +1212,11 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
-        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
-        if let Some(&base) = self.window.get()
-            && base != 0
-        {
-            // SAFETY: our view; whoever writes through it holds the section.
-            unsafe {
-                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: base as *mut c_void,
-                })
-            };
+        window_cache_evict_section(self.id);
+        if self.budget_bytes > 0 {
+            release_commit_section_bytes(self.budget_bytes);
         }
+        bump_generation();
         victory_gpu::title_memory_section_gone(self.handle as usize);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
@@ -514,10 +1237,29 @@ struct Physical {
     views: BTreeMap<usize, (usize, Slice)>,
     /// Placeholders that are some view's own, left by its unmapping: address
     /// and length. The title may have joined one with others since.
-    holes: HashMap<usize, usize>,
+    holes: BTreeMap<usize, usize>,
 }
 
 impl Physical {
+    /// Removes any tracked hole overlapping `[start, end)`.
+    fn clear_holes(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let first = self
+            .holes
+            .range(..=start)
+            .next_back()
+            .filter(|&(&base, &len)| base + len > start)
+            .map(|(&base, _)| base);
+        let hit: Vec<usize> = first
+            .into_iter()
+            .chain(self.holes.range(start + 1..end).map(|(&base, _)| base))
+            .collect();
+        for base in hit {
+            self.holes.remove(&base);
+        }
+    }
     /// What the page at `at` shows.
     fn slice_at(&self, at: usize) -> Option<Slice> {
         self.views
@@ -528,6 +1270,19 @@ impl Physical {
                 index: s.index + (at - base) / PAGE,
                 section: s.section.clone(),
             })
+    }
+
+    /// Whether any mapped view overlaps `[start, end)`.
+    fn overlaps_view(&self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+        let before = self
+            .views
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(&base, &(size, _))| base + size > start);
+        before || self.views.range(start + 1..end).next().is_some()
     }
 }
 
@@ -544,8 +1299,12 @@ struct Shown {
     /// The addresses that show a page, by the page's section and index.
     /// Views of more than [`SHORT`] pages are in `long`.
     pages: HashMap<(usize, usize), Vec<usize>>,
-    /// Address, bytes, section, first page.
-    long: Vec<(usize, usize, usize, usize)>,
+    /// Views longer than [`SHORT`] pages, keyed by `Arc::as_ptr(&section)`:
+    /// `(base, len, first_index)`.
+    long: HashMap<usize, Vec<(usize, usize, usize)>>,
+    /// Lock-minimal view index for [`query_mapped_stretch`]:
+    /// `base -> (len, section_handle, section_offset, sec_committed)`.
+    views: BTreeMap<usize, (usize, usize, u64, bool)>,
 }
 
 /// Pages of a view noted page by page in [`Shown::pages`].
@@ -560,9 +1319,18 @@ fn shown_mut() -> RwLockWriteGuard<'static, Shown> {
 
 impl Shown {
     fn note(&mut self, base: usize, len: usize, slice: &Slice) {
+        self.views.insert(
+            base,
+            (
+                len,
+                slice.section.handle as usize,
+                (slice.index * PAGE) as u64,
+                slice.section.sec_committed,
+            ),
+        );
         let section = Arc::as_ptr(&slice.section) as usize;
         if len / PAGE > SHORT {
-            self.long.push((base, len, section, slice.index));
+            self.long.entry(section).or_default().push((base, len, slice.index));
             return;
         }
         for k in 0..len / PAGE {
@@ -571,11 +1339,17 @@ impl Shown {
     }
 
     fn forget(&mut self, base: usize, len: usize, slice: &Slice) {
+        self.views.remove(&base);
+        let section = Arc::as_ptr(&slice.section) as usize;
         if len / PAGE > SHORT {
-            self.long.retain(|view| view.0 != base);
+            if let Some(views) = self.long.get_mut(&section) {
+                views.retain(|view| view.0 != base);
+                if views.is_empty() {
+                    self.long.remove(&section);
+                }
+            }
             return;
         }
-        let section = Arc::as_ptr(&slice.section) as usize;
         for k in 0..len / PAGE {
             let key = (section, slice.index + k);
             if let Some(at) = self.pages.get_mut(&key) {
@@ -592,13 +1366,91 @@ impl Shown {
         let section = Arc::as_ptr(&slice.section) as usize;
         let mut out: Vec<(usize, usize)> =
             self.pages.get(&(section, slice.index)).into_iter().flatten().map(|&at| (at, PAGE)).collect();
-        for &(base, len, of, index) in &self.long {
-            if of == section && (index..index + len / PAGE).contains(&slice.index) {
-                out.push((base + (slice.index - index) * PAGE, PAGE));
+        if let Some(views) = self.long.get(&section) {
+            for &(base, len, index) in views {
+                if (index..index + len / PAGE).contains(&slice.index) {
+                    out.push((base + (slice.index - index) * PAGE, PAGE));
+                }
             }
         }
         out
     }
+}
+
+fn mapped_stretch_in(
+    views: &BTreeMap<usize, (usize, usize, u64, bool)>,
+    at: usize,
+    req_end: usize,
+) -> Option<(usize, usize, usize, u64, bool)> {
+    let (&first_base, &(first_len, section, first_off, committed)) =
+        views.range(..=at).next_back()?;
+    let first_end = first_base.checked_add(first_len)?;
+    if at >= first_end {
+        return None;
+    }
+    let mut stretch_base = first_base;
+    let mut stretch_off = first_off;
+    for (&vbase, &(vlen, vsec, voff, vcom)) in views.range(..first_base).rev() {
+        if vsec != section
+            || vcom != committed
+            || vbase + vlen != stretch_base
+            || voff.checked_add(vlen as u64) != Some(stretch_off)
+        {
+            break;
+        }
+        stretch_base = vbase;
+        stretch_off = voff;
+    }
+    let mut stretch_end = first_end;
+    let mut expected_off = first_off.checked_add(first_len as u64)?;
+    for (&vbase, &(vlen, vsec, voff, vcom)) in views.range(first_base + 1..) {
+        if vbase != stretch_end
+            || vsec != section
+            || vcom != committed
+            || voff != expected_off
+        {
+            break;
+        }
+        stretch_end = stretch_end.checked_add(vlen)?;
+        expected_off = expected_off.checked_add(vlen as u64)?;
+    }
+    (stretch_end >= req_end).then_some((
+        stretch_base,
+        stretch_end - stretch_base,
+        section,
+        stretch_off,
+        committed,
+    ))
+}
+
+/// Finds the maximal contiguous stretch of mapped views covering `[at, at + len)`
+/// from one section at contiguous section offsets, without taking [`PHYSICAL`].
+pub fn query_mapped_stretch(at: usize, len: usize) -> Option<MappedStretch> {
+    if len == 0 {
+        return None;
+    }
+    let req_end = at.checked_add(len)?;
+    for _ in 0..2 {
+        let gen_before = mapping_generation();
+        let found = {
+            let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+            mapped_stretch_in(&shown.views, at, req_end)
+        };
+        let gen_after = mapping_generation();
+        if gen_before == gen_after {
+            return found.map(
+                |(base, len, section, section_offset, committed_section)| MappedStretch {
+                    base,
+                    len,
+                    section,
+                    section_offset,
+                    committed_section,
+                    generation: gen_after,
+                },
+            );
+        }
+    }
+    None
 }
 
 /// See [`pages_written`].
@@ -637,6 +1489,199 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
     PAGES.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether new physical-page sections should attempt `SEC_COMMIT` backing so
+/// the GPU side can open them via `OpenExistingHeapFromFileMapping`.
+fn commit_sections() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        if on_wine() {
+            return true;
+        }
+        let explicit = std::env::var("VICTORY_INPLACE_SECTIONS")
+            .ok()
+            .map(|v| v.trim().to_owned());
+        if explicit.as_deref() == Some("0") {
+            return false;
+        }
+        explicit.as_deref() == Some("1")
+            || port_expand_on()
+            || std::env::var("VICTORY_INPLACE_ALL").is_ok_and(|v| v.trim() == "1")
+            || std::env::var("VICTORY_INPLACE")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .is_some_and(|n| n >= 3)
+    });
+    *ON
+}
+
+/// Default total/per-allocation `SEC_COMMIT` section cap (`1024 MiB`): keeps
+/// the 185 MB 32-bit heap and 710 MB Pool A eligible for zero-pin `port 1`
+/// while preventing gigabyte streaming pools from pre-committing RAM.
+const DEFAULT_COMMIT_SECTION_MAX_MB: usize = 1024;
+/// `SEC_COMMIT` allocations up to this size remain a single section (preserving
+/// contiguous `arrange()` on the 185 MB 32-bit heap).
+const COMMIT_SUBSECTION_THRESHOLD: usize = 256 * MIB;
+/// Sub-section size for larger `SEC_COMMIT` pools (e.g. Pool A) so D3D12 only
+/// opens sub-sections that actually contain placed buffers.
+const COMMIT_SUBSECTION_BYTES: usize = 128 * MIB;
+/// Default chunk size for large `SEC_RESERVE` physical pools (`32 MiB`, clamped
+/// `16..=64 MiB` via `VICTORY_RESERVE_CHUNK_MB`) so freed slices reclaim commit
+/// as soon as their sub-section empties.
+const DEFAULT_RESERVE_CHUNK_MB: usize = 32;
+
+/// Live bytes backed by `SEC_COMMIT` physical sections (excluding sparse Wine).
+static COMMITTED_SECTION_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+fn try_reserve_commit_section_bytes(bytes: usize, limit: usize) -> bool {
+    let mut cur = COMMITTED_SECTION_BYTES.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(bytes) else {
+            return false;
+        };
+        if next > limit {
+            return false;
+        }
+        match COMMITTED_SECTION_BYTES.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn release_commit_section_bytes(bytes: usize) {
+    let _ = COMMITTED_SECTION_BYTES.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_sub(bytes))
+    });
+}
+
+/// Largest section / total budget (in bytes) eligible for `SEC_COMMIT` backing
+/// (`VICTORY_INPLACE_SECTION_MAX_MB`, default `1024` MiB).
+fn commit_section_max_bytes() -> usize {
+    static MAX: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("VICTORY_INPLACE_SECTION_MAX_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_COMMIT_SECTION_MAX_MB)
+            .saturating_mul(MIB)
+    });
+    *MAX
+}
+
+fn reserve_chunk_bytes() -> usize {
+    static CHUNK: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("VICTORY_RESERVE_CHUNK_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_RESERVE_CHUNK_MB)
+            .clamp(16, 64)
+            .saturating_mul(MIB)
+    });
+    *CHUNK
+}
+
+/// Event-driven epoch bumped whenever physical pages are allocated or mapped,
+/// replacing `Sleep(1)` polling in DirectStorage page-list waits.
+static PAGE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static PAGE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+static PAGE_WAIT: LazyLock<(Mutex<u64>, Condvar)> = LazyLock::new(|| (Mutex::new(0), Condvar::new()));
+
+pub(crate) fn page_epoch() -> u64 {
+    PAGE_EPOCH.load(Ordering::Acquire)
+}
+
+fn notify_page_waiters() {
+    let next = PAGE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    if PAGE_WAITERS.load(Ordering::Acquire) > 0 {
+        let mut guard = PAGE_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = next;
+        drop(guard);
+        PAGE_WAIT.1.notify_all();
+    }
+}
+
+pub(crate) fn wait_page_epoch(seen: u64, timeout: std::time::Duration) -> u64 {
+    let cur = PAGE_EPOCH.load(Ordering::Acquire);
+    if cur != seen || timeout.is_zero() {
+        return cur;
+    }
+    struct WaiterGuard;
+    impl Drop for WaiterGuard {
+        fn drop(&mut self) {
+            PAGE_WAITERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    PAGE_WAITERS.fetch_add(1, Ordering::AcqRel);
+    let _guard = WaiterGuard;
+    let lock = PAGE_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+    if PAGE_EPOCH.load(Ordering::Acquire) != seen {
+        return PAGE_EPOCH.load(Ordering::Acquire);
+    }
+    let _ = PAGE_WAIT
+        .1
+        .wait_timeout_while(lock, timeout, |_| PAGE_EPOCH.load(Ordering::Acquire) == seen)
+        .unwrap_or_else(|e| e.into_inner());
+    PAGE_EPOCH.load(Ordering::Acquire)
+}
+
+/// Creates a pagefile-backed section of `size` bytes, optionally trying
+/// `SEC_COMMIT` first and falling back to `SEC_RESERVE` on Windows if commit
+/// fails. Returns `(handle, sec_committed)`.
+fn create_section_handle(size: usize, try_commit: bool) -> Option<(HANDLE, bool)> {
+    let hi = (size as u64 >> 32) as u32;
+    let lo = size as u32;
+    if try_commit {
+        // SAFETY: plain section creation.
+        let handle = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_COMMIT,
+                hi,
+                lo,
+                std::ptr::null(),
+            )
+        };
+        if !handle.is_null() {
+            return Some((handle, true));
+        }
+        if on_wine() {
+            return None;
+        }
+        static WARNED: AtomicU64 = AtomicU64::new(0);
+        if WARNED.fetch_add(1, Ordering::Relaxed) < 8 {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(
+                size,
+                %error,
+                "SEC_COMMIT section creation failed; falling back to SEC_RESERVE"
+            );
+        }
+    }
+    // SAFETY: plain section creation.
+    let handle = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE | SEC_RESERVE,
+            hi,
+            lo,
+            std::ptr::null(),
+        )
+    };
+    (!handle.is_null()).then_some((handle, false))
+}
+
+#[cfg(test)]
+fn allocate_section(n: usize, try_commit: bool) -> Option<Arc<Section>> {
+    let size = n.checked_mul(PAGE).filter(|&s| s > 0)?;
+    let (handle, sec_committed) = create_section_handle(size, try_commit)?;
+    Some(Arc::new(Section::new(handle, n, 0, sec_committed, 0)))
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -651,55 +1696,100 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
+    let wine = on_wine();
+    let max_commit = commit_section_max_bytes();
+    let budget_reserved = !wine
+        && commit_sections()
+        && size <= max_commit
+        && try_reserve_commit_section_bytes(size, max_commit);
+    let want_commit = wine || budget_reserved;
+
+    let chunk_pages = if want_commit {
+        if wine || size <= COMMIT_SUBSECTION_THRESHOLD {
+            n
+        } else {
+            (COMMIT_SUBSECTION_BYTES / PAGE).max(1)
+        }
+    } else {
+        let reserve_chunk = (reserve_chunk_bytes() / PAGE).max(1);
+        if n <= reserve_chunk { n } else { reserve_chunk }
     };
-    if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-        return 0;
+
+    // `(handle, chunk_pages, sec_committed, budget_bytes)` per created sub-section.
+    let mut created: Vec<(HANDLE, usize, bool, usize)> = Vec::with_capacity(n.div_ceil(chunk_pages));
+    let mut remaining_budget = if budget_reserved { size } else { 0 };
+    let mut offset_pages = 0usize;
+    while offset_pages < n {
+        let this_pages = (n - offset_pages).min(chunk_pages);
+        let this_bytes = this_pages * PAGE;
+        let Some((handle, sec_committed)) = create_section_handle(this_bytes, want_commit) else {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(n, offset_pages, %error, "XMemAllocatePhysicalPages failed");
+            for (h, _, _, b) in created {
+                if b > 0 {
+                    release_commit_section_bytes(b);
+                }
+                // SAFETY: handle created in this call and not published yet.
+                unsafe { CloseHandle(h) };
+            }
+            if remaining_budget > 0 {
+                release_commit_section_bytes(remaining_budget);
+            }
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        };
+        let section_budget = if budget_reserved {
+            remaining_budget = remaining_budget.saturating_sub(this_bytes);
+            if sec_committed {
+                this_bytes
+            } else {
+                release_commit_section_bytes(this_bytes);
+                0
+            }
+        } else {
+            0
+        };
+        created.push((handle, this_pages, sec_committed, section_budget));
+        offset_pages += this_pages;
     }
+
+    let sub_sections = created.len();
+    let any_committed = created.iter().any(|c| c.2);
     tracing::debug!(
         n,
+        sub_sections,
+        sec_committed = any_committed,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
+    // For the GPU side's in-place census: only committed sections can be
     // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section {
-        handle,
-        pages: n,
-        window: std::sync::OnceLock::new(),
-        committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-    });
+    for &(handle, this_pages, sec_committed, _) in &created {
+        victory_gpu::title_memory_section(handle as usize, (this_pages * PAGE) as u64, sec_committed);
+    }
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
-    for index in 0..n {
-        let slice = Slice {
-            section: section.clone(),
-            index,
-        };
-        table.pages.insert(first + index * FRAMES, slice);
+    let mut page_offset = 0usize;
+    for (handle, this_pages, sec_committed, section_budget) in created {
+        let section = Arc::new(Section::new(
+            handle,
+            this_pages,
+            first + page_offset * FRAMES,
+            sec_committed,
+            section_budget,
+        ));
+        for index in 0..this_pages {
+            let slice = Slice {
+                section: section.clone(),
+                index,
+            };
+            table.pages.insert(first + (page_offset + index) * FRAMES, slice);
+        }
+        page_offset += this_pages;
     }
+    TRACKED_PHYSICAL_PAGES.fetch_add(n, Ordering::Relaxed);
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
     drop(table);
@@ -707,6 +1797,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
     }
+    notify_page_waiters();
     1
 }
 
@@ -723,9 +1814,23 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // SAFETY: the title passes `n` page numbers.
     let numbers = unsafe { std::slice::from_raw_parts(pages, n) }.to_vec();
     let mut table = page_table_mut();
-    // Dropped without the lock: the last page of a section unmaps its window.
-    let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
+    // Dropped without the lock: the last page of a sub-section evicts its
+    // sliding windows and closes its handle immediately.
+    let gone: Vec<Slice> = numbers
+        .iter()
+        .filter_map(|number| {
+            let slice = table.pages.remove(number)?;
+            slice.section.owners[slice.index].store(0, Ordering::Relaxed);
+            Some(slice)
+        })
+        .collect();
+    let freed = gone.len();
     drop(table);
+    if freed > 0 {
+        let _ = TRACKED_PHYSICAL_PAGES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(freed))
+        });
+    }
     drop(gone);
     1
 }
@@ -757,9 +1862,16 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        if !slice.section.sec_committed && !commit(at.Value as usize, len) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
+        }
+        // Mark touched so `arrange` / `arrange_fresh_run` never swaps written slices.
+        for p in slice.index..(slice.index + n).min(slice.section.pages) {
+            let bit = 1u64 << (p % 64);
+            if slice.section.committed[p / 64].load(Ordering::Relaxed) & bit == 0 {
+                slice.section.committed[p / 64].fetch_or(bit, Ordering::AcqRel);
+            }
         }
         Some(view)
     }
@@ -830,10 +1942,27 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
     at
 }
 
+/// Splits a contiguous page run `(index, n)` at `WINDOW_CHUNK_PAGES` (16 MiB)
+/// boundaries so each sub-run fits inside a single cached sliding window chunk.
+fn split_window_chunks(mut index: usize, mut n: usize) -> impl Iterator<Item = (usize, usize)> {
+    std::iter::from_fn(move || {
+        if n == 0 {
+            return None;
+        }
+        let room = WINDOW_CHUNK_PAGES - (index % WINDOW_CHUNK_PAGES);
+        let take = n.min(room);
+        let chunk = (index, take);
+        index += take;
+        n -= take;
+        Some(chunk)
+    })
+}
+
 /// Copies `data` into physical pages, from `offset` bytes into the first,
 /// whether or not they are mapped anywhere (DirectStorage destinations).
-/// One view per run of consecutive pages, not one per page: each view
-/// costs a map, a commit and an unmap (which flushes every core's TLB).
+/// Runs straddling 16 MiB sliding-window boundaries are split per chunk so
+/// writes hit the cached sliding window instead of falling back to one-shot
+/// `MapViewOfFile` + `UnmapViewOfFile` kernel TLB shootdowns.
 /// False if a page is unknown or the host fails.
 pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
     let Some(runs) = runs(pages, offset, data.len()) else {
@@ -841,18 +1970,25 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     };
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
-        let k = (n * PAGE - within).min(data.len() - done);
-        if let Some(at) = slice.section.window(slice.index, *n) {
-            // SAFETY: committed bytes of the section's view, which `runs`
-            // holds; the title's other uses of them race as on the console.
-            unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (at + within) as *mut u8, k) };
-        } else {
-            let Some(mut view) = View::map(slice, *n) else {
-                return false;
-            };
-            view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
+        for (sub_index, sub_n) in split_window_chunks(slice.index, *n) {
+            if done >= data.len() {
+                break;
+            }
+            let k = (sub_n * PAGE - within).min(data.len() - done);
+            if let Some(mut guard) = slice.section.window(sub_index, sub_n) {
+                guard.bytes_mut()[within..within + k].copy_from_slice(&data[done..done + k]);
+            } else {
+                let sub = Slice {
+                    section: slice.section.clone(),
+                    index: sub_index,
+                };
+                let Some(mut view) = View::map(&sub, sub_n) else {
+                    return false;
+                };
+                view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
+            }
+            (within, done) = (0, done + k);
         }
-        (within, done) = (0, done + k);
     }
     true
 }
@@ -867,8 +2003,9 @@ pub(crate) struct PageWindow {
 }
 
 enum Window {
-    /// In the section's own view, which the section holds.
-    Kept(usize, #[expect(dead_code, reason = "held for the view")] Arc<Section>),
+    /// Sliding window guard kept mapped until dropped; `Arc<Section>` drops
+    /// second so the section handle outlives the view.
+    Kept(WindowGuard, #[expect(dead_code, reason = "held for the section")] Arc<Section>),
     Own(View),
 }
 
@@ -876,27 +2013,28 @@ impl PageWindow {
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
         let (within, len) = (self.within, self.len);
         match &mut self.view {
-            // SAFETY: committed bytes of the section's view, ours alone as
-            // far as the runtime goes (other views alias them, as the
-            // console's do).
-            Window::Kept(at, _) => unsafe { std::slice::from_raw_parts_mut((*at + within) as *mut u8, len) },
+            Window::Kept(guard, _) => &mut guard.bytes_mut()[within..within + len],
             Window::Own(view) => &mut view.bytes()[within..within + len],
         }
     }
 }
 
 /// A window on bytes `[offset, offset + len)` of `pages` when they are
-/// consecutive pages of one allocation (how titles usually hand them out);
-/// `None` otherwise (pages of several allocations, out of order, or
-/// unknown, or a host failure), which `write_physical` then handles or
-/// reports.
+/// consecutive pages of one allocation inside a single cached sliding window;
+/// `None` otherwise (pages of several allocations, out of order, straddling a
+/// 16 MiB window boundary while sliding windows are active, unknown, or a host
+/// failure), which `write_physical` then handles via chunk-split cached windows.
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
     let runs = runs(pages, offset, len)?;
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
+    let straddles_chunk = window_cache_max_bytes() > 0
+        && *n > 0
+        && slice.index / WINDOW_CHUNK_PAGES != (slice.index + *n - 1) / WINDOW_CHUNK_PAGES;
     let view = match slice.section.window(slice.index, *n) {
-        Some(at) => Window::Kept(at, slice.section.clone()),
+        Some(guard) => Window::Kept(guard, slice.section.clone()),
+        None if straddles_chunk => return None,
         None => Window::Own(View::map(slice, *n)?),
     };
     Some(PageWindow {
@@ -1059,33 +2197,56 @@ fn lean() -> bool {
     *ON
 }
 
-/// The title's streaming thread runs below normal priority, as do sixteen
-/// workers of ours when pipelines are made; on the console nothing else
-/// wants its core. Called where that thread maps and submits: lifts a
-/// thread that is below normal to above it (`VICTORY_STREAM_PRIORITY=0`:
-/// left as the title set it).
+/// The title's streaming thread runs below normal priority, as do background
+/// workers when pipelines are made; on the console nothing else wants its
+/// core. Called where that thread maps and submits: lifts a thread that is
+/// below normal to normal priority (`VICTORY_STREAM_PRIORITY=0`: left as the
+/// title set it) without preempting title render threads.
 pub(crate) fn lift_thread() {
+    use std::cell::Cell;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_NORMAL,
     };
     static ON: LazyLock<bool> =
         LazyLock::new(|| std::env::var_os("VICTORY_STREAM_PRIORITY").is_none_or(|v| v != "0"));
     if !*ON {
         return;
     }
+    thread_local! {
+        static CHECKED: Cell<bool> = const { Cell::new(false) };
+    }
+    if CHECKED.with(Cell::get) {
+        return;
+    }
+    CHECKED.with(|c| c.set(true));
     // SAFETY: plain calls on this thread.
     unsafe {
         let thread = GetCurrentThread();
         if matches!(GetThreadPriority(thread), -2..0) {
-            SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+            SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
         }
     }
 }
 
-/// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`; the GPU side's half is
-/// `victory_gpu`'s `port`): read here for xmem's part, [`arrange`].
+/// Expanded in-place placement (`VICTORY_PORT_EXPAND` non-zero, or
+/// `VICTORY_INPLACE_ALL=1`): enables `SEC_COMMIT` backing and 64-bit fresh-slice
+/// arrangement so 64-bit placeholder pools become contiguous section stretches.
+fn port_expand_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("VICTORY_PORT_EXPAND")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "2" | "3" | "safe" | "sections" | "all"))
+            || std::env::var("VICTORY_INPLACE_ALL").is_ok_and(|v| v.trim() == "1")
+    });
+    *ON
+}
+
+/// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`, or expanded in-place mode):
+/// read here for xmem's part, [`arrange`].
 fn port_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1") || port_expand_on()
+    });
     *ON
 }
 
@@ -1093,32 +2254,239 @@ fn port_on() -> bool {
 /// base and bytes (one, of 185 MB, in the title).
 static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
+/// The title's 64-bit placeholder reservations (`MEM_RESERVE_PLACEHOLDER`), used
+/// when [`port_expand_on`] is active.
+static HIGH_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
 /// Pages given another place in their section so far by [`arrange`], and
 /// the times it found a page that was not fresh.
 static ARRANGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Before `pages` are mapped at `base`: if `base` lies in a 32-bit graphics
-/// reservation ([`LOW_RESERVATIONS`]) whose pages are all one section of
-/// the same size, the page numbers are given the slices of that section in
-/// the reservation's address order (each page at its offset in the
-/// reservation), so that the reservation becomes one stretch of the section
-/// and the GPU side can open it as one heap.
+/// Finds the first contiguous run of `need` fresh (never mapped, never written)
+/// slice indices in `section` using word-level skipping.
+fn find_fresh_run(section: &Section, need: usize) -> Option<usize> {
+    if need == 0 || need > section.pages {
+        return None;
+    }
+    let words = section.committed.len();
+    let start_word = section.fresh_word.load(Ordering::Relaxed).min(words);
+    let mut run_start = 0usize;
+    let mut run_len = 0usize;
+    let mut all_full_so_far = true;
+    for w in start_word..words {
+        let word_start = w * 64;
+        let valid_bits = (section.pages - word_start).min(64);
+        let raw = section.committed[w].load(Ordering::Acquire);
+        let occupied = if valid_bits < 64 {
+            raw | (!0u64 << valid_bits)
+        } else {
+            raw
+        };
+        if occupied == u64::MAX {
+            run_len = 0;
+            if all_full_so_far {
+                section.fresh_word.fetch_max(w + 1, Ordering::Relaxed);
+            }
+            continue;
+        }
+        all_full_so_far = false;
+        if occupied == 0 {
+            if run_len == 0 {
+                run_start = word_start;
+            }
+            run_len += 64;
+            if run_len >= need {
+                return Some(run_start);
+            }
+            continue;
+        }
+        let mut bits = occupied;
+        let mut bit = 0usize;
+        while bit < valid_bits {
+            if bits & 1 == 0 {
+                let zeros = (bits.trailing_zeros() as usize).min(valid_bits - bit);
+                if run_len == 0 {
+                    run_start = word_start + bit;
+                }
+                run_len += zeros;
+                if run_len >= need {
+                    return Some(run_start);
+                }
+                bit += zeros;
+                bits = if zeros == 64 { 0 } else { bits >> zeros };
+            } else {
+                let ones = (bits.trailing_ones() as usize).min(valid_bits - bit);
+                run_len = 0;
+                bit += ones;
+                bits = if ones == 64 { 0 } else { bits >> ones };
+            }
+        }
+    }
+    None
+}
+
+/// Reorders `pages` (when `pages.len() > 1`, distinct, all fresh, all from one
+/// section, and not already ascending consecutive slices) into a single contiguous
+/// run of fresh slices in that section so `XMemMapPhysicalPages` maps them as
+/// one contiguous view (`Cover::Run`).
+fn arrange_fresh_run(pages: &[usize]) -> u64 {
+    if pages.len() < 2 {
+        return 0;
+    }
+    // Fast path under read lock: verify single section, all fresh, and not already consecutive.
+    {
+        let table = page_table();
+        let Some(first) = table.pages.get(&pages[0]) else {
+            return 0;
+        };
+        let section = &first.section;
+        if section.pages < pages.len() {
+            return 0;
+        }
+        let mut already_consecutive = true;
+        for (i, p) in pages.iter().enumerate() {
+            let Some(s) = table.pages.get(p) else {
+                return 0;
+            };
+            if !Arc::ptr_eq(&s.section, section) {
+                return 0;
+            }
+            if section.committed[s.index / 64].load(Ordering::Acquire) >> (s.index % 64) & 1 != 0 {
+                return 0;
+            }
+            if s.index != first.index + i {
+                already_consecutive = false;
+            }
+        }
+        if already_consecutive || find_fresh_run(section, pages.len()).is_none() {
+            return 0;
+        }
+    }
+    // Reject duplicate page numbers within the same mapping call before mutating.
+    let mut seen = std::collections::HashSet::with_capacity(pages.len());
+    if !pages.iter().all(|&p| seen.insert(p)) {
+        return 0;
+    }
+    let mut table = page_table_mut();
+    let Some(section) = pages.first().and_then(|p| table.pages.get(p)).map(|s| s.section.clone()) else {
+        return 0;
+    };
+    let fresh = |index: usize| section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
+    if !pages.iter().all(|p| {
+        table
+            .pages
+            .get(p)
+            .is_some_and(|s| Arc::ptr_eq(&s.section, &section) && fresh(s.index))
+    }) {
+        return 0;
+    }
+    let Some(run_start) = find_fresh_run(&section, pages.len()) else {
+        return 0;
+    };
+    let mut moved = 0u64;
+    for (i, &number) in pages.iter().enumerate() {
+        let want = run_start + i;
+        let Some(have) = table.pages.get(&number).map(|s| s.index) else {
+            continue;
+        };
+        if have == want {
+            continue;
+        }
+        let other = section.owners[want].load(Ordering::Relaxed);
+        if other != 0 {
+            if let Some(slice) = table.pages.get_mut(&other) {
+                slice.index = have;
+            }
+            section.owners[have].store(other, Ordering::Relaxed);
+        } else {
+            section.owners[have].store(0, Ordering::Relaxed);
+        }
+        if let Some(slice) = table.pages.get_mut(&number) {
+            slice.index = want;
+        }
+        section.owners[want].store(number, Ordering::Relaxed);
+        moved += 1;
+    }
+    if moved > 0 {
+        ARRANGED[0].fetch_add(moved, Ordering::Relaxed);
+    }
+    moved
+}
+
+/// Before `pages` are mapped at `base`: if `base` lies in a tracked reservation
+/// ([`LOW_RESERVATIONS`], or [`HIGH_RESERVATIONS`] when expanded) whose pages
+/// are all one section of at least the reservation size, the page numbers are
+/// given the slices of that section in the reservation's address order so the
+/// reservation becomes one stretch of the section. Under [`port_expand_on`],
+/// also coalesces multi-page mappings of fresh single-section pages into a
+/// contiguous fresh run even when a reservation is backed by multiple sections.
 ///
-/// the title takes all the pages of its 185 MB heap in one call
+/// The title takes all the pages of its 185 MB heap in one call
 /// and maps its five pieces in another order than their addresses (run
 /// port1-1: "Scattered"). Only fresh slices are exchanged: never mapped,
 /// never written (no commit bit), so every page still reads as zeros and
 /// which slice a number names is not observable by the title.
 fn arrange(base: usize, pages: &[usize]) {
-    let Some((first, bytes)) = LOW_RESERVATIONS
+    let reservation = LOW_RESERVATIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .copied()
         .find(|&(at, len)| at <= base && base + pages.len() * PAGE <= at + len)
-    else {
+        .or_else(|| {
+            port_expand_on().then(|| {
+                HIGH_RESERVATIONS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .copied()
+                    .find(|&(at, len)| at <= base && base + pages.len() * PAGE <= at + len)
+            })?
+        });
+    let Some((first, bytes)) = reservation else {
+        if port_expand_on() {
+            arrange_fresh_run(pages);
+        }
         return;
     };
+    let start_index = (base - first) / PAGE;
+    // Fast path under read lock: skip the write lock when pages are already in
+    // address order or ineligible.
+    {
+        let table = page_table();
+        let Some(section) = pages.first().and_then(|p| table.pages.get(p)).map(|s| &s.section)
+        else {
+            return;
+        };
+        if section.pages * PAGE < bytes
+            || !pages
+                .iter()
+                .all(|p| table.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.section, section)))
+        {
+            drop(table);
+            if port_expand_on() {
+                arrange_fresh_run(pages);
+                return;
+            }
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!(
+                    at = format_args!("{base:#x}"),
+                    pages = pages.len(),
+                    reservation = bytes / PAGE,
+                    "renderer port 1: pages mapped into the 32-bit heap are not of one section as big as it: left where they are"
+                );
+            }
+            return;
+        }
+        if pages
+            .iter()
+            .enumerate()
+            .all(|(i, p)| table.pages.get(p).is_some_and(|s| s.index == start_index + i))
+        {
+            return;
+        }
+    }
     let mut table = page_table_mut();
     let Some(section) = pages.first().and_then(|p| table.pages.get(p)).map(|s| s.section.clone()) else {
         return;
@@ -1126,30 +2494,13 @@ fn arrange(base: usize, pages: &[usize]) {
     if section.pages * PAGE < bytes
         || !pages.iter().all(|p| table.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.section, &section)))
     {
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-            tracing::warn!(
-                at = format_args!("{base:#x}"),
-                pages = pages.len(),
-                section_pages = section.pages,
-                reservation = bytes / PAGE,
-                "renderer port 1: pages mapped into the 32-bit heap are not of one section as big as it: left where they are"
-            );
-        }
         return;
     }
     let fresh = |index: usize| section.committed[index / 64].load(Ordering::Acquire) >> (index % 64) & 1 == 0;
-    // Which number has which slice of the section.
-    let mut owner: HashMap<usize, usize> = table
-        .pages
-        .iter()
-        .filter(|(_, s)| Arc::ptr_eq(&s.section, &section))
-        .map(|(&number, s)| (s.index, number))
-        .collect();
     let mut moved = 0u64;
-    for (i, number) in pages.iter().enumerate() {
-        let want = (base - first) / PAGE + i;
-        let Some(have) = table.pages.get(number).map(|s| s.index) else {
+    for (i, &number) in pages.iter().enumerate() {
+        let want = start_index + i;
+        let Some(have) = table.pages.get(&number).map(|s| s.index) else {
             continue;
         };
         if have == want {
@@ -1159,16 +2510,19 @@ fn arrange(base: usize, pages: &[usize]) {
             ARRANGED[1].fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        if let Some(other) = owner.get(&want).copied()
-            && let Some(slice) = table.pages.get_mut(&other)
-        {
-            slice.index = have;
-            owner.insert(have, other);
+        let other = section.owners[want].load(Ordering::Relaxed);
+        if other != 0 {
+            if let Some(slice) = table.pages.get_mut(&other) {
+                slice.index = have;
+            }
+            section.owners[have].store(other, Ordering::Relaxed);
+        } else {
+            section.owners[have].store(0, Ordering::Relaxed);
         }
-        if let Some(slice) = table.pages.get_mut(number) {
+        if let Some(slice) = table.pages.get_mut(&number) {
             slice.index = want;
         }
-        owner.insert(want, *number);
+        section.owners[want].store(number, Ordering::Relaxed);
         moved += 1;
     }
     if moved > 0 {
@@ -1196,17 +2550,17 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
-    if port_on()
-        && let Some(pages) = &pages
-    {
-        arrange(base, pages);
-    }
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
     let mut physical = physical();
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
+    }
+    if port_on()
+        && let Some(pages) = &pages
+    {
+        arrange(base, pages);
     }
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
@@ -1242,6 +2596,9 @@ pub extern "system" fn XMemMapPhysicalPages(
         }
         i += run;
     }
+    drop(_changing);
+    drop(physical);
+    notify_page_waiters();
     address
 }
 
@@ -1256,14 +2613,16 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
-    if side_by_side() > 1 && n > 1 {
+    if n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
             // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
             .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
             .collect();
         if wanted.iter().all(|w| w.0 % PAGE == 0) {
-            return scatter(&wanted).into();
+            let ok = scatter(&wanted);
+            notify_page_waiters();
+            return ok.into();
         }
     }
     for i in 0..n {
@@ -1289,35 +2648,64 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// in place of what `to` shows; `from` 0 unmaps. The GPU's page-mapping
 /// copies (`victory_gpu`, queue `CopyPageMappingsBatchX`):
 /// the title maps pages into a pool view, then has the GPU map them into its tiled
-/// heap. Page by page; false if a source page is not mapped physical memory.
+/// heap. Coalesces consecutive slices of one section into multi-page views;
+/// false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
+    let runs: Vec<(usize, usize, Slice)> = if from != 0 {
+        let mut runs: Vec<(usize, usize, Slice)> = Vec::new();
+        for k in (0..len).step_by(PAGE) {
+            let Some(slice) = physical.slice_at(from + k) else {
+                return false;
+            };
+            match runs.last_mut() {
+                Some((run_offset, run_pages, first))
+                    if *run_offset + *run_pages * PAGE == k
+                        && Arc::ptr_eq(&first.section, &slice.section)
+                        && slice.index == first.index + *run_pages =>
+                {
+                    *run_pages += 1;
+                }
+                _ => runs.push((k, 1, slice)),
+            }
+        }
+        runs
+    } else {
+        Vec::new()
+    };
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
     unmap(&mut physical, to, len);
-    for k in (0..len).step_by(PAGE) {
-        if from == 0 {
-            break;
-        }
-        let at = from + k;
-        let Some(slice) = physical.slice_at(at) else {
-            return false;
-        };
-        if !map(&mut physical, to + k, PAGE, slice) {
+    for (run_offset, run_pages, first_slice) in runs {
+        if !map(&mut physical, to + run_offset, run_pages * PAGE, first_slice) {
             return false;
         }
     }
     true
 }
 
+/// Whether `(to, slice)` extends `last` into one contiguous multi-page op.
+fn can_coalesce(last: &Op, to: usize, slice: &Option<Slice>) -> bool {
+    if last.at + last.len != to {
+        return false;
+    }
+    match (&last.slice, slice) {
+        (None, None) => true,
+        (Some(prev), Some(next)) => {
+            Arc::ptr_eq(&prev.section, &next.section) && next.index == prev.index + last.len / PAGE
+        }
+        _ => false,
+    }
+}
+
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
-    if side_by_side() <= 1 {
+    if ranges.len() <= 1 {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
     }
     // By the page: the address, and the one whose page it is to show.
@@ -1336,17 +2724,31 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         let _busy = Busy::begin();
         let mut physical = physical();
         let mut ops: Vec<Op> = Vec::new();
+        let mut group_pages = 0usize;
         let mut touched = std::collections::HashSet::new();
         for &(to, from) in &pages[at..] {
             // A page the group changes already, or one it would be mapped
             // from: after it.
-            if ops.len() == GROUP || touched.contains(&to) || from.is_some_and(|from| touched.contains(&from)) {
+            if group_pages >= MAX_GROUP_PAGES
+                || touched.contains(&to)
+                || from.is_some_and(|from| touched.contains(&from))
+            {
                 break;
             }
             let slice = from.map(|from| physical.slice_at(from));
-            ok &= !matches!(slice, Some(None));
+            let missing = matches!(slice, Some(None));
+            let resolved = slice.flatten();
+            if let Some(last) = ops.last_mut().filter(|last| can_coalesce(last, to, &resolved)) {
+                last.len += PAGE;
+            } else {
+                if ops.len() == GROUP {
+                    break;
+                }
+                ops.push(Op::new(to, resolved));
+            }
+            ok &= !missing;
             touched.insert(to);
-            ops.push(Op::new(to, slice.flatten()));
+            group_pages += 1;
             at += 1;
         }
         let _changing = victory_gpu::title_memory_remapping();
@@ -1364,6 +2766,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         let _busy = Busy::begin();
         let mut costed = Costed::begin(None);
         let mut ops: Vec<Op> = Vec::new();
+        let mut group_pages = 0usize;
         let mut physical = physical();
         if let Some(costed) = &mut costed {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
@@ -1372,20 +2775,34 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
             let table = page_table();
             let mut touched = std::collections::HashSet::new();
             for &(to, page) in &wanted[at..] {
-                if ops.len() == GROUP || !touched.insert(to) {
+                if group_pages >= MAX_GROUP_PAGES || touched.contains(&to) {
                     break;
                 }
-                let slice = table.pages.get(&page).cloned();
-                if page != 0 && slice.is_none() {
+                let slice = if page == 0 {
+                    None
+                } else {
+                    table.pages.get(&page).cloned()
+                };
+                let unknown = page != 0 && slice.is_none();
+                if let Some(last) = ops.last_mut().filter(|last| can_coalesce(last, to, &slice)) {
+                    last.len += PAGE;
+                } else {
+                    if ops.len() == GROUP {
+                        break;
+                    }
+                    ops.push(Op::new(to, slice));
+                }
+                if unknown {
                     tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
                     ok = false;
                 }
-                ops.push(Op::new(to, slice));
+                touched.insert(to);
+                group_pages += 1;
                 at += 1;
             }
         }
         if let Some(costed) = &mut costed {
-            costed.pages = Some(ops.len());
+            costed.pages = Some(group_pages);
         }
         let _changing = victory_gpu::title_memory_remapping();
         ok &= change(&mut physical, ops);
@@ -1393,8 +2810,11 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
     ok
 }
 
-/// Pages changed under the locks at once.
+/// Distinct view ops changed under the locks at once.
 const GROUP: usize = 64;
+/// Upper bound on total pages coalesced into one group so [`PHYSICAL`] is not
+/// held indefinitely on huge ranges.
+const MAX_GROUP_PAGES: usize = GROUP * 16;
 
 /// How many threads map a group of pages side by side (`VICTORY_MAP_THREADS`;
 /// 8 unless set; 1: the caller alone, a page after the other; `auto`: 1 while
@@ -1429,12 +2849,13 @@ fn side_by_side() -> usize {
 /// by side, each for a millisecond or two a page in the world's first seconds.
 const WIDE: usize = 16;
 
-/// `VICTORY_MAP_THREADS` as a number; `None`: by how much there is to map.
+/// `VICTORY_MAP_THREADS` as a number (default `1` to avoid multi-thread
+/// `AddressCreationLock` / VAD contention); `None` (`auto`): adaptive.
 fn asked_threads() -> Option<usize> {
     static ASKED: LazyLock<Option<usize>> = LazyLock::new(|| {
         match std::env::var("VICTORY_MAP_THREADS") {
             Ok(v) if v.trim() == "auto" => None,
-            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).clamp(1, 32)),
+            v => Some(v.ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1).clamp(1, 32)),
         }
     });
     *ASKED
@@ -1449,11 +2870,14 @@ static BUSY: (Mutex<Option<std::time::Instant>>, AtomicU64, std::sync::atomic::A
 /// More than a quarter of a window, and the calls are what loading waits for
 /// (one thread of the title's makes them); less than a twentieth, they are
 /// not any more.
-struct Busy(std::time::Instant);
+struct Busy(Option<std::time::Instant>);
 
 impl Busy {
     fn begin() -> Busy {
-        Busy(std::time::Instant::now())
+        if asked_threads().is_some() {
+            return Busy(None);
+        }
+        Busy(Some(std::time::Instant::now()))
     }
 }
 
@@ -1464,11 +2888,15 @@ fn busy_after(was: bool, spent: std::time::Duration, window: std::time::Duration
 
 impl Drop for Busy {
     fn drop(&mut self) {
+        let Some(started) = self.0 else {
+            return;
+        };
         const WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
         let now = std::time::Instant::now();
-        let all = BUSY.1.fetch_add((now - self.0).as_nanos() as u64, Ordering::Relaxed) + (now - self.0).as_nanos() as u64;
+        let elapsed = (now - started).as_nanos() as u64;
+        let all = BUSY.1.fetch_add(elapsed, Ordering::Relaxed) + elapsed;
         let mut began = BUSY.0.lock().unwrap_or_else(|e| e.into_inner());
-        let window = now - *began.get_or_insert(self.0);
+        let window = now - *began.get_or_insert(started);
         if window < WINDOW {
             return;
         }
@@ -1491,19 +2919,24 @@ impl Drop for Busy {
     }
 }
 
-/// A page of address space to unmap and, with a slice, map anew.
+/// A contiguous range of address space to unmap and, with a slice, map anew.
 struct Op {
     at: usize,
+    len: usize,
     slice: Option<Slice>,
-    /// A view of this page alone is there, to be unmapped.
+    /// A view of this exact range is there, to be unmapped.
     had: bool,
-    /// The placeholder is the page's own (or will be, after the unmapping).
+    /// The placeholder is this range's own (or will be, after the unmapping).
     own: bool,
 }
 
 impl Op {
     fn new(at: usize, slice: Option<Slice>) -> Op {
-        Op { at, slice, had: false, own: false }
+        Op::new_run(at, PAGE, slice)
+    }
+
+    fn new_run(at: usize, len: usize, slice: Option<Slice>) -> Op {
+        Op { at, len, slice, had: false, own: false }
     }
 
     /// The system calls; whether the host did as asked.
@@ -1518,70 +2951,119 @@ impl Op {
                 )
             });
             if gone == 0 {
+                tracing::warn!(
+                    address = format_args!("{:#x}", self.at),
+                    len = self.len,
+                    error = %std::io::Error::last_os_error(),
+                    "unmapping physical pages failed"
+                );
                 return false;
             }
         }
         let Some(slice) = &self.slice else {
             return true;
         };
-        show(self.at, PAGE, slice, self.own)
+        show(self.at, self.len, slice, self.own)
     }
 }
 
-/// Does `ops`, each of another page, side by side: first what is noted of
-/// the pages goes, then the system calls, then what is there now is noted.
+/// Does `ops`, each of a disjoint range, side by side: first what is noted of
+/// the views goes, then the system calls, then what is there now is noted.
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
-    for op in &mut ops {
-        let there = physical
-            .views
-            .range(..=op.at)
-            .next_back()
-            .filter(|(base, view)| op.at < **base + view.0)
-            .map(|(base, view)| (*base, view.0));
-        match there {
-            Some((base, PAGE)) if base == op.at => {
-                if let Some((size, slice)) = physical.views.remove(&op.at) {
-                    shown_mut().forget(op.at, size, &slice);
-                }
-                victory_gpu::title_memory_unmapping(op.at, PAGE);
-                physical.holes.remove(&op.at);
-                (op.had, op.own) = (true, lean());
+    // Merge covered intervals of ops that do not match an exact existing view
+    // so unmapping or overwriting pieces of a larger view unmaps each covered
+    // stretch once instead of unmapping and remapping a shrinking remainder
+    // per op. Exact existing views stay untouched for parallel unmapping.
+    let mut non_exact: Vec<(usize, usize)> = ops
+        .iter()
+        .filter(|op| physical.views.get(&op.at).is_none_or(|(size, _)| *size != op.len))
+        .map(|op| (op.at, op.at + op.len))
+        .collect();
+    if !non_exact.is_empty() {
+        non_exact.sort_unstable_by_key(|&(start, _)| start);
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(non_exact.len());
+        for (start, end) in non_exact {
+            match merged.last_mut() {
+                Some((_, last_end)) if *last_end == start => *last_end = end,
+                _ => merged.push((start, end)),
             }
-            // Part of a larger view.
-            Some(_) => {
-                unmap(physical, op.at, PAGE);
-            }
-            None => {}
         }
-        if op.had {
+        for (start, end) in merged {
+            if physical.overlaps_view(start, end) {
+                unmap(physical, start, end - start);
+            }
+        }
+    }
+
+    let mut to_forget: Vec<(usize, usize, Slice)> = Vec::new();
+    for op in &mut ops {
+        if physical.views.get(&op.at).is_some_and(|(size, _)| *size == op.len) {
+            if let Some((size, slice)) = physical.views.remove(&op.at) {
+                to_forget.push((op.at, size, slice));
+            }
+            victory_gpu::title_memory_unmapping(op.at, op.len);
+            physical.clear_holes(op.at, op.at + op.len);
+            (op.had, op.own) = (true, lean());
             continue;
         }
-        op.own = physical.holes.remove(&op.at) == Some(PAGE) && lean();
-        if op.slice.is_some() && !op.own {
-            // Cut out of a larger placeholder here, not side by side: a
-            // thread that maps a piece while others cut the same one can
-            // fail.
-            split(op.at, PAGE);
-            op.own = true;
+        if op.slice.is_some() {
+            let exact_hole = physical.holes.get(&op.at) == Some(&op.len);
+            physical.clear_holes(op.at, op.at + op.len);
+            op.own = exact_hole && lean();
+            if !op.own {
+                // Cut out of (or coalesce within) placeholders here, not side by
+                // side: a thread that maps a piece while others cut the same one
+                // can fail.
+                prepare_placeholder(op.at, op.len);
+                op.own = true;
+            }
         }
+    }
+    if !to_forget.is_empty() {
+        let mut shown = shown_mut();
+        for (at, len, slice) in &to_forget {
+            shown.forget(*at, *len, slice);
+        }
+        bump_generation();
+    }
+    if ops.iter().all(|op| !op.had && op.slice.is_none()) {
+        return true;
     }
     let done = pool::all(ops);
     let mut ok = true;
+    let mut to_note: Vec<(usize, usize, Slice)> = Vec::new();
     for (op, done) in done {
         match op.slice {
             Some(slice) if done => {
-                // As in `map`.
-                shown_mut().note(op.at, PAGE, &slice);
-                victory_gpu::title_memory_remapped(op.at, PAGE);
-                victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
-                physical.views.insert(op.at, (PAGE, slice));
+                to_note.push((op.at, op.len, slice));
             }
             None if op.had && done => {
-                physical.holes.insert(op.at, PAGE);
+                physical.clear_holes(op.at, op.at + op.len);
+                physical.holes.insert(op.at, op.len);
             }
             _ => ok &= done,
+        }
+    }
+    if !to_note.is_empty() {
+        {
+            let mut shown = shown_mut();
+            for (at, len, slice) in &to_note {
+                shown.note(*at, *len, slice);
+            }
+            bump_generation();
+        }
+        for (at, len, slice) in to_note {
+            // As in `map`.
+            victory_gpu::title_memory_remapped(at, len);
+            victory_gpu::title_memory_view(
+                at,
+                len,
+                slice.section.handle as usize,
+                (slice.index * PAGE) as u64,
+            );
+            physical.views.insert(at, (len, slice));
         }
     }
     ok
@@ -1639,11 +3121,6 @@ mod pool {
     }
 
     fn serve(pool: &Pool) {
-        use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-        };
-        // SAFETY: a plain call on our own thread.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
         let mut batches = pool.batches.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let Some(batch) = batches.front().cloned() else {
@@ -1665,8 +3142,9 @@ mod pool {
 
     /// Runs `ops`; each with whether the host did it.
     pub(super) fn all(ops: Vec<Op>) -> Vec<(Op, bool)> {
-        // Waking the others takes longer than a few quick calls.
-        if ops.len() < 3 {
+        // Run inline when single-threaded (`VICTORY_MAP_THREADS=1`) or too small
+        // to justify waking worker threads.
+        if ops.len() < 3 || side_by_side() <= 1 {
             return ops
                 .into_iter()
                 .map(|op| {
@@ -1700,7 +3178,13 @@ mod pool {
             .ops
             .iter()
             .map(|(op, done)| {
-                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own };
+                let op = Op {
+                    at: op.at,
+                    len: op.len,
+                    slice: op.slice.clone(),
+                    had: op.had,
+                    own: op.own,
+                };
                 (op, done.load(Ordering::Acquire))
             })
             .collect()
@@ -1708,16 +3192,22 @@ mod pool {
 }
 
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
-/// must lie in one placeholder.
+/// must lie in one placeholder (or adjacent placeholders of one reservation).
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
-    let own = physical.holes.remove(&base) == Some(len) && lean();
+    let exact_hole = physical.holes.get(&base) == Some(&len);
+    physical.clear_holes(base, base + len);
+    let own = exact_hole && lean();
     if !show(base, len, &slice, own) {
         return false;
     }
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
     // without notice at these addresses ([`pages_written`]), are there by
     // the time the copies of them go.
-    shown_mut().note(base, len, &slice);
+    {
+        let mut shown = shown_mut();
+        shown.note(base, len, &slice);
+        bump_generation();
+    }
     // New contents, read-write: the GPU side's copies no longer guard it.
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
@@ -1726,9 +3216,9 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     true
 }
 
-/// Cuts `[base, base + len)` out of the placeholder it is in (which fails
-/// harmlessly when the range is the whole placeholder).
-fn split(base: usize, len: usize) {
+/// Cuts `[base, base + len)` out of the placeholder it is in (fails harmlessly
+/// when the range is already one whole placeholder or spans several).
+fn split(base: usize, len: usize) -> bool {
     // SAFETY: acts only on a placeholder.
     counted(Call::Split, || unsafe {
         VirtualFree(
@@ -1736,7 +3226,36 @@ fn split(base: usize, len: usize) {
             len,
             MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
         )
-    });
+    }) != 0
+}
+
+/// Ensures `[base, base + len)` is a single placeholder ready for
+/// `MapViewOfFile3`, splitting a larger placeholder or coalescing adjacent
+/// placeholders within the same reservation.
+fn prepare_placeholder(base: usize, len: usize) {
+    if split(base, len) || len <= PAGE {
+        return;
+    }
+    let coalesce = || {
+        // SAFETY: acts only on adjacent placeholders from one reservation.
+        counted(Call::Split, || unsafe {
+            VirtualFree(
+                base as *mut c_void,
+                len,
+                MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+            )
+        }) != 0
+    };
+    if coalesce() {
+        return;
+    }
+    // `VirtualQueryEx` merges adjacent identical placeholders in its output,
+    // hiding internal placeholder boundaries. Splitting the first and last
+    // pages guarantees no placeholder overhangs either endpoint so coalescing
+    // `[base, base + len)` into one placeholder succeeds.
+    split(base, PAGE);
+    split(base + len - PAGE, PAGE);
+    coalesce();
 }
 
 /// The system calls of [`map`]; `own`: the placeholder at `base` is `len`
@@ -1760,14 +3279,30 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
     };
     let mut view = if own { map_view() } else { MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() } };
     if view.Value as usize != base {
-        split(base, len);
+        prepare_placeholder(base, len);
         view = map_view();
     }
     if view.Value as usize != base {
+        let error = std::io::Error::last_os_error();
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: querying our own address space into an initialized struct.
+        let queried = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                base as *const c_void,
+                &mut mbi,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        } != 0;
         tracing::warn!(
             address = format_args!("{base:#x}"),
             len,
-            error = %std::io::Error::last_os_error(),
+            own,
+            %error,
+            mbi_state = format_args!("{:#x}", if queried { mbi.State } else { 0 }),
+            mbi_type = format_args!("{:#x}", if queried { mbi.Type } else { 0 }),
+            mbi_region = if queried { mbi.RegionSize } else { 0 },
+            mbi_protect = format_args!("{:#x}", if queried { mbi.Protect } else { 0 }),
             "mapping physical pages failed (not a placeholder?)"
         );
         return false;
@@ -1866,7 +3401,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
-        shown_mut().forget(at, size, &slice);
+        {
+            let mut shown = shown_mut();
+            shown.forget(at, size, &slice);
+            bump_generation();
+        }
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
             victory_gpu::title_memory_splitting(at, size);
@@ -1882,6 +3421,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
+        physical.clear_holes(at, at + size);
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }
@@ -1914,11 +3454,9 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
-/// The title's budget and our process's commit as what it uses. No tools
-/// memory: a retail console.
-// shortcut: all fields are filled whatever the flags ask for, and use is
-// not split by bandwidth class (GPU-optimal use reads 0); track
-// allocations per class if a title budgets from that field.
+/// The title's budget and tracked title memory usage (virtual allocations,
+/// physical pages, and default heap — excluding the host layer's VRAM/SHR/cache
+/// commit). No tools memory: a retail console.
 pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
     if out.is_null() {
         return 0;
@@ -1929,21 +3467,23 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    let physical_pages = TRACKED_PHYSICAL_PAGES.load(Ordering::Relaxed);
+    let tracked_used = TRACKED_VIRTUAL_BYTES
+        .load(Ordering::Relaxed)
+        .saturating_add(physical_pages.saturating_mul(PAGE))
+        .saturating_add(TRACKED_HEAP_BYTES.load(Ordering::Relaxed));
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used: if tracked_used > 0 {
+            tracked_used
+        } else {
+            counters.PagefileUsage
+        },
+        physical_pages: physical_pages.min(u32::MAX as usize) as u32,
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
-    // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (27 GB in run 60's gameplay against a
-    // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
@@ -1952,6 +3492,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             which = _which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
+            process_mb = counters.PagefileUsage >> 20,
             "the title asks how much memory it uses"
         );
     }
@@ -1984,10 +3525,25 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
-    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
-        victory_gpu::title_memory_freed(address as usize, size);
+        let at = address as usize;
+        if kind & MEM_RELEASE != 0 {
+            LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| r.0 != at);
+            HIGH_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| r.0 != at);
+        }
+        private_region_free(at, size, kind);
+        victory_gpu::title_memory_freed(at, size);
+        if kind == MEM_RELEASE && size == 0 {
+            if let Some(recycled_len) = try_recycle_virtual_release(at) {
+                if recycled_len > size {
+                    victory_gpu::title_memory_freed(at, recycled_len);
+                }
+                return 1;
+            }
+        } else {
+            untrack_recyclable_range(at, size);
+        }
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
@@ -2160,6 +3716,93 @@ mod tests {
         unsafe { at(3).cast::<u32>().write(7) };
         assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn arrange_fresh_run_coalesces_scattered_fresh_pages_and_preserves_committed_pages() {
+        let pages = allocate(8);
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            8 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!base.is_null());
+        let at = |k: usize| base.wrapping_byte_add(k * PAGE);
+
+        // Map and write pages 0 and 1 so slices 0..2 are committed (not fresh).
+        assert_eq!(XMemMapPhysicalPages(at(0), 2, pages[..2].as_ptr()), at(0));
+        // SAFETY: pages 0..2 are mapped read-write.
+        unsafe {
+            at(0).cast::<u64>().write(0x1111_2222);
+            at(1).cast::<u64>().write(0x3333_4444);
+        }
+
+        // Duplicate page numbers must be rejected without mutating slice indices.
+        assert_eq!(arrange_fresh_run(&[pages[7], pages[7], pages[3]]), 0);
+        // Any committed page in the batch must prevent swapping.
+        assert_eq!(arrange_fresh_run(&[pages[0], pages[7], pages[3]]), 0);
+
+        // Four out-of-order fresh pages from the same section coalesce into one contiguous run.
+        let scrambled = [pages[7], pages[3], pages[5], pages[2]];
+        assert!(arrange_fresh_run(&scrambled) > 0);
+        let indices: Vec<usize> = {
+            let table = page_table();
+            scrambled.iter().map(|p| table.pages[p].index).collect()
+        };
+        assert!(indices[0] >= 2, "must not overwrite committed slices 0..2: {indices:?}");
+        assert_eq!(
+            indices,
+            vec![indices[0], indices[0] + 1, indices[0] + 2, indices[0] + 3],
+            "fresh pages must be arranged into a contiguous ascending run"
+        );
+        // All 8 pages still map to 8 distinct slice indices (exact bijection).
+        let all_indices: std::collections::HashSet<usize> = {
+            let table = page_table();
+            pages.iter().map(|p| table.pages[p].index).collect()
+        };
+        assert_eq!(all_indices.len(), 8);
+
+        // Mapping the arranged pages creates ONE single 4-page view instead of 4 scattered views.
+        assert_eq!(XMemMapPhysicalPages(at(2), 4, scrambled.as_ptr()), at(2));
+        let view_len = physical().views.get(&(at(2) as usize)).map(|v| v.0);
+        assert_eq!(view_len, Some(4 * PAGE));
+
+        // Committed pages 0 and 1 retain their exact bytes.
+        // SAFETY: pages 0..2 are still mapped read-write.
+        unsafe {
+            assert_eq!(at(0).cast::<u64>().read(), 0x1111_2222);
+            assert_eq!(at(1).cast::<u64>().read(), 0x3333_4444);
+        }
+
+        assert_eq!(XMemMapPhysicalPages(base, 8, std::ptr::null()), base);
+        // SAFETY: unmapped reservation owned by this test.
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+        assert_eq!(XMemFreePhysicalPages(8, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn find_fresh_run_word_skips_across_word_boundaries_and_partial_tail() {
+        let section = allocate_section(135, false).expect("section");
+        // Mark word 0 completely full, word 1 full except bits 61..64, word 2 bit 0..3 fresh then bit 3 full.
+        section.committed[0].store(u64::MAX, Ordering::Release);
+        section.committed[1].store(!(0b111u64 << 61), Ordering::Release);
+        section.committed[2].store(1u64 << 3, Ordering::Release);
+
+        // Run of 6 spans word 1 (61..64) into word 2 (128..131).
+        assert_eq!(find_fresh_run(&section, 6), Some(125));
+        // Cursor advanced past full word 0, stopped before partially-free word 1.
+        assert_eq!(section.fresh_word.load(Ordering::Relaxed), 1);
+        // Run of 7 does not fit in 125..131 (len 6) or tail 132..135 (len 3).
+        assert_eq!(find_fresh_run(&section, 7), None);
+        // Run of 3 fits in 125..128 first, and if 125..131 are filled, fits at 132..135 (partial tail).
+        section.committed[1].store(u64::MAX, Ordering::Release);
+        section.committed[2].store(0b1111u64, Ordering::Release);
+        assert_eq!(find_fresh_run(&section, 3), Some(132));
+        assert_eq!(section.fresh_word.load(Ordering::Relaxed), 2);
+        // Partial tail only has 3 valid bits (132, 133, 134); requesting 4 must not read past section.pages.
+        assert_eq!(find_fresh_run(&section, 4), None);
     }
 
     #[test]
@@ -2686,5 +4329,448 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn map_alias_and_aliases_coalesce_contiguous_runs() {
+        let (a, b) = (allocate(8), allocate(2));
+        let reserve = |n: usize| {
+            let p = XMemVirtualAlloc(
+                std::ptr::null_mut(),
+                n * PAGE,
+                MEM_RESERVE | PAGES_64K,
+                0,
+                PAGE_READWRITE,
+            );
+            assert!(!p.is_null());
+            p
+        };
+        let (src, dst) = (reserve(10), reserve(10));
+        let mut src_pages = Vec::with_capacity(10);
+        src_pages.extend_from_slice(&a[..4]);
+        src_pages.extend_from_slice(&b[..2]);
+        src_pages.extend_from_slice(&a[4..8]);
+        assert_eq!(XMemMapPhysicalPages(src, 10, src_pages.as_ptr()), src);
+        for i in 0..10usize {
+            // SAFETY: all 10 pages of `src` are mapped read-write.
+            unsafe { src.wrapping_byte_add(i * PAGE).cast::<u64>().write(0x100 + i as u64) };
+        }
+
+        let view_sizes = |base: usize, count: usize| -> Vec<usize> {
+            physical()
+                .views
+                .range(base..base + count * PAGE)
+                .map(|(_, (len, _))| *len)
+                .collect()
+        };
+
+        // `map_alias` coalesces into 3 runs matching the 3 contiguous section runs.
+        assert!(map_alias(dst as u64, src as u64, (10 * PAGE) as u64));
+        assert_eq!(view_sizes(dst as usize, 10), vec![4 * PAGE, 2 * PAGE, 4 * PAGE]);
+        for i in 0..10usize {
+            // SAFETY: aliased read-write pages.
+            assert_eq!(
+                unsafe { dst.wrapping_byte_add(i * PAGE).cast::<u64>().read() },
+                0x100 + i as u64
+            );
+        }
+
+        // Unmap through `map_aliases`, then re-alias in pieces that still coalesce.
+        assert!(map_aliases(&[(dst as u64, 0, (10 * PAGE) as u64)]));
+        assert!(view_sizes(dst as usize, 10).is_empty());
+        assert!(map_aliases(&[
+            (dst as u64, src as u64, (2 * PAGE) as u64),
+            (
+                dst.wrapping_byte_add(2 * PAGE) as u64,
+                src.wrapping_byte_add(2 * PAGE) as u64,
+                (8 * PAGE) as u64,
+            ),
+        ]));
+        assert_eq!(view_sizes(dst as usize, 10), vec![4 * PAGE, 2 * PAGE, 4 * PAGE]);
+        for i in 0..10usize {
+            // SAFETY: aliased read-write pages.
+            assert_eq!(
+                unsafe { dst.wrapping_byte_add(i * PAGE).cast::<u64>().read() },
+                0x100 + i as u64
+            );
+        }
+
+        assert!(map_aliases(&[(dst as u64, 0, (10 * PAGE) as u64)]));
+        assert_eq!(XMemMapPhysicalPages(src, 10, std::ptr::null()), src);
+        // SAFETY: unmapped reservations we own.
+        unsafe {
+            VirtualFree(src, 0, MEM_RELEASE);
+            VirtualFree(dst, 0, MEM_RELEASE);
+        }
+        assert_eq!(XMemFreePhysicalPages(8, a.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(2, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn query_mapped_stretch_and_generation_track_remaps() {
+        let (a, b) = (allocate(4), allocate(2));
+        let base_ptr = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            6 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!base_ptr.is_null());
+        let base = base_ptr as usize;
+        let g0 = mapping_generation();
+        assert!(query_mapped_stretch(base, PAGE).is_none());
+
+        // Map `a` as two adjacent 2-page views; `query_mapped_stretch` merges them.
+        assert_eq!(XMemMapPhysicalPages(base_ptr, 2, a.as_ptr()), base_ptr);
+        let mid = base_ptr.wrapping_byte_add(2 * PAGE);
+        assert_eq!(XMemMapPhysicalPages(mid, 2, a[2..].as_ptr()), mid);
+        let tail = base_ptr.wrapping_byte_add(4 * PAGE);
+        assert_eq!(XMemMapPhysicalPages(tail, 2, b.as_ptr()), tail);
+
+        let g1 = mapping_generation();
+        assert!(g1 > g0);
+
+        let stretch_a = query_mapped_stretch(base + PAGE, 2 * PAGE).expect("merged stretch");
+        assert_eq!(stretch_a.base, base);
+        assert_eq!(stretch_a.len, 4 * PAGE);
+        assert_eq!(stretch_a.section_offset, 0);
+        assert!(stretch_a.generation >= g1);
+
+        // Crossing into another section returns None.
+        assert!(query_mapped_stretch(base + 3 * PAGE, 2 * PAGE).is_none());
+        let stretch_b = query_mapped_stretch(base + 4 * PAGE, 2 * PAGE).expect("second section");
+        assert_eq!(stretch_b.base, base + 4 * PAGE);
+        assert_eq!(stretch_b.len, 2 * PAGE);
+        assert_ne!(stretch_b.section, stretch_a.section);
+
+        // Unmapping a middle page splits the stretch and bumps the generation.
+        let hole = base_ptr.wrapping_byte_add(PAGE);
+        assert_eq!(XMemMapPhysicalPages(hole, 1, std::ptr::null()), hole);
+        let g2 = mapping_generation();
+        assert!(g2 > g1);
+        assert!(query_mapped_stretch(base + PAGE, PAGE).is_none());
+        assert!(query_mapped_stretch(base, 2 * PAGE).is_none());
+
+        let left = query_mapped_stretch(base, PAGE).expect("left piece");
+        assert_eq!((left.base, left.len, left.section_offset), (base, PAGE, 0));
+        let right = query_mapped_stretch(base + 2 * PAGE, 2 * PAGE).expect("right piece");
+        assert_eq!(
+            (right.base, right.len, right.section_offset),
+            (base + 2 * PAGE, 2 * PAGE, (2 * PAGE) as u64)
+        );
+        assert!(right.generation >= g2);
+
+        assert_eq!(XMemMapPhysicalPages(base_ptr, 6, std::ptr::null()), base_ptr);
+        // SAFETY: unmapped reservation we own.
+        unsafe { VirtualFree(base_ptr, 0, MEM_RELEASE) };
+        assert_eq!(XMemFreePhysicalPages(4, a.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(2, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn query_private_region_tracks_alloc_commit_and_free() {
+        let ptr = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            MEM_RESERVE,
+            GRAPHICS,
+            PAGE_NOACCESS,
+        );
+        assert!(!ptr.is_null());
+        let base = ptr as usize;
+
+        let r0 = query_private_region(base, 4 * PAGE).expect("reserved region");
+        assert_eq!(r0.base, base);
+        assert_eq!(r0.len, 4 * PAGE);
+        assert!(!r0.committed);
+        assert!(r0.write_watched);
+
+        // Commit the middle 2 pages.
+        let mid_ptr = ptr.wrapping_byte_add(PAGE);
+        assert_eq!(
+            XMemVirtualAlloc(mid_ptr, 2 * PAGE, MEM_COMMIT, GRAPHICS, PAGE_READWRITE),
+            mid_ptr
+        );
+        let r_mid = query_private_region(base + PAGE, 2 * PAGE).expect("committed subrange");
+        assert_eq!((r_mid.base, r_mid.len), (base + PAGE, 2 * PAGE));
+        assert!(r_mid.committed);
+        assert!(r_mid.write_watched);
+        assert!(r_mid.generation > r0.generation);
+
+        let r_lo = query_private_region(base, PAGE).expect("uncommitted prefix");
+        assert!(!r_lo.committed);
+        let r_hi = query_private_region(base + 3 * PAGE, PAGE).expect("uncommitted suffix");
+        assert!(!r_hi.committed);
+
+        // Committing both ends coalesces the reservation back into one committed region.
+        assert_eq!(XMemVirtualAlloc(ptr, PAGE, MEM_COMMIT, GRAPHICS, PAGE_READWRITE), ptr);
+        let end_ptr = ptr.wrapping_byte_add(3 * PAGE);
+        assert_eq!(
+            XMemVirtualAlloc(end_ptr, PAGE, MEM_COMMIT, GRAPHICS, PAGE_READWRITE),
+            end_ptr
+        );
+        let r_all = query_private_region(base, 4 * PAGE).expect("coalesced committed region");
+        assert_eq!((r_all.base, r_all.len, r_all.committed), (base, 4 * PAGE, true));
+
+        // Decommit a sub-range through `title_virtual_free`.
+        assert_ne!(title_virtual_free(mid_ptr, PAGE, MEM_DECOMMIT), 0);
+        let r_dec = query_private_region(base + PAGE, PAGE).expect("decommitted subrange");
+        assert!(!r_dec.committed);
+        assert!(r_dec.generation > r_all.generation);
+        let r_rem = query_private_region(base + 2 * PAGE, 2 * PAGE).expect("still committed");
+        assert!(r_rem.committed);
+
+        // Release the whole reservation.
+        assert_ne!(title_virtual_free(ptr, 0, MEM_RELEASE), 0);
+        assert!(query_private_region(base, PAGE).is_none());
+        assert!(query_private_region(base + 2 * PAGE, PAGE).is_none());
+        assert!(mapping_generation() > r_dec.generation);
+    }
+
+    #[test]
+    fn shown_long_views_indexed_by_section() {
+        let sec_a = allocate_section(SHORT + 4, false).expect("section A");
+        let sec_b = allocate_section(SHORT + 4, false).expect("section B");
+        let mut shown = Shown::default();
+        let long_len = (SHORT + 2) * PAGE;
+
+        let slice_a = Slice { section: sec_a.clone(), index: 1 };
+        let slice_b = Slice { section: sec_b.clone(), index: 0 };
+        shown.note(0x1000_0000, long_len, &slice_a);
+        shown.note(0x2000_0000, long_len, &slice_b);
+        assert_eq!(shown.long.len(), 2);
+
+        assert_eq!(
+            shown.at(&Slice { section: sec_a.clone(), index: 1 }),
+            vec![(0x1000_0000, PAGE)]
+        );
+        assert_eq!(
+            shown.at(&Slice { section: sec_a.clone(), index: SHORT + 2 }),
+            vec![(0x1000_0000 + (SHORT + 1) * PAGE, PAGE)]
+        );
+        assert!(shown.at(&Slice { section: sec_a.clone(), index: 0 }).is_empty());
+        assert_eq!(
+            shown.at(&Slice { section: sec_b.clone(), index: 0 }),
+            vec![(0x2000_0000, PAGE)]
+        );
+
+        shown.forget(0x1000_0000, long_len, &slice_a);
+        assert_eq!(shown.long.len(), 1);
+        assert!(shown.at(&Slice { section: sec_a.clone(), index: 1 }).is_empty());
+        assert_eq!(
+            shown.at(&Slice { section: sec_b.clone(), index: 0 }),
+            vec![(0x2000_0000, PAGE)]
+        );
+
+        shown.forget(0x2000_0000, long_len, &slice_b);
+        assert!(shown.long.is_empty());
+    }
+
+    #[test]
+    fn committed_section_helper_creates_sec_commit_section() {
+        let committed = allocate_section(2, true).expect("SEC_COMMIT section");
+        assert!(committed.sec_committed);
+        let guard = committed.window(0, 2).expect("window on committed section");
+        let at = guard.addr();
+        // SAFETY: 2 committed 64 KiB pages mapped writable through `committed`'s window.
+        unsafe {
+            (at as *mut u64).write(0xdead_beef_cafe_babe);
+            assert_eq!((at as *const u64).read(), 0xdead_beef_cafe_babe);
+            ((at + PAGE) as *mut u64).write(0x1234_5678);
+            assert_eq!(((at + PAGE) as *const u64).read(), 0x1234_5678);
+        }
+        assert!(committed.commit_shown(0, at, 2 * PAGE));
+        drop(guard);
+
+        let reserved = allocate_section(2, false).expect("SEC_RESERVE section");
+        assert!(!reserved.sec_committed);
+        let rguard = reserved.window(0, 2).expect("window on reserved section");
+        let rat = rguard.addr();
+        // SAFETY: `window` commits reserved pages before returning.
+        unsafe {
+            (rat as *mut u64).write(42);
+            assert_eq!((rat as *const u64).read(), 42);
+        }
+        drop(rguard);
+    }
+
+    #[test]
+    fn large_reserve_pool_chunks_into_independent_subsections_and_evicts_windows() {
+        // Allocate 40 MiB (640 pages > 32 MiB reserve chunk): must split into >= 2 sub-sections.
+        let n = 40 * MIB / PAGE;
+        let pages = allocate(n);
+        let (first_sec, last_sec) = {
+            let table = page_table();
+            (
+                table.pages[&pages[0]].section.clone(),
+                table.pages[&pages[n - 1]].section.clone(),
+            )
+        };
+        assert!(
+            !Arc::ptr_eq(&first_sec, &last_sec),
+            "40 MiB SEC_RESERVE pool must split into multiple sub-sections"
+        );
+        assert!(!first_sec.sec_committed && !last_sec.sec_committed);
+        let first_id = first_sec.id;
+
+        // Write through bounded sliding window across a chunk boundary (> 16 MiB) and verify.
+        let boundary = WINDOW_CHUNK_PAGES * PAGE - 16;
+        let payload = [0x3cu8; 64];
+        assert!(write_physical(&pages, boundary, &payload));
+        let mut w = page_window(&pages, 0, PAGE).expect("first page window");
+        w.bytes()[..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+
+        // Evicting the section from cache while `w` is live must NOT unmap `w`'s chunk.
+        window_cache_evict_section(first_id);
+        assert_eq!(w.bytes()[..8], 0x1122_3344_5566_7788u64.to_le_bytes());
+        drop(w);
+
+        // Freeing the first sub-section's pages drops it cleanly while the tail stays alive.
+        let first_pages = first_sec.pages;
+        drop(first_sec);
+        assert_eq!(XMemFreePhysicalPages(first_pages, pages[..first_pages].as_ptr()), 1);
+        assert!(page_table().pages.get(&pages[0]).is_none());
+        assert!(page_table().pages.get(&pages[n - 1]).is_some());
+        drop(last_sec);
+        assert_eq!(
+            XMemFreePhysicalPages(n - first_pages, pages[first_pages..].as_ptr()),
+            1
+        );
+    }
+
+    #[test]
+    fn virtual_alloc_freelist_recycles_with_zero_fill_and_write_watch() {
+        let p1 = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            128 * 1024,
+            MEM_RESERVE | MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert!(!p1.is_null());
+        // SAFETY: 128 KiB committed RW block.
+        unsafe {
+            p1.cast::<u8>().write_bytes(0xEE, 128 * 1024);
+        }
+        assert_ne!(title_virtual_free(p1, 0, MEM_RELEASE), 0);
+        assert!(query_private_region(p1 as usize, 128 * 1024).is_none());
+
+        let p2 = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            128 * 1024,
+            MEM_RESERVE | MEM_COMMIT,
+            GRAPHICS,
+            PAGE_READWRITE,
+        );
+        assert_eq!(p2, p1, "matching size class should recycle block from freelist");
+        // SAFETY: reused committed RW block must be zero-filled.
+        let bytes = unsafe { std::slice::from_raw_parts(p2.cast::<u8>(), 128 * 1024) };
+        assert!(bytes.iter().all(|&b| b == 0), "recycled block must be zeroed");
+
+        // Must preserve MEM_WRITE_WATCH and start clean (0 dirty pages after ResetWriteWatch).
+        let (mut found, mut count, mut gran) = ([0usize; 4], 4, 0);
+        // SAFETY: valid write-watched allocation.
+        let rc = unsafe {
+            windows_sys::Win32::System::Memory::GetWriteWatch(
+                0,
+                p2,
+                128 * 1024,
+                found.as_mut_ptr().cast(),
+                &mut count,
+                &mut gran,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(count, 0, "ResetWriteWatch clears zero-fill dirty bits");
+        assert_ne!(title_virtual_free(p2, 0, MEM_RELEASE), 0);
+    }
+
+    #[test]
+    fn working_set_stats_track_title_allocations_and_free() {
+        let mut before = WorkingSet::default();
+        assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut before), 1);
+
+        let pages = allocate(8);
+        let mut with_pages = WorkingSet::default();
+        assert_eq!(XMemGetWorkingSetStatistics(0x2000_0001, &mut with_pages), 1);
+        assert!(with_pages.physical_pages >= 8);
+        assert!(with_pages.title_used >= 8 * PAGE);
+
+        assert_eq!(XMemFreePhysicalPages(8, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn clear_holes_removes_overlapping_and_interior_holes() {
+        let mut phys = Physical::default();
+        phys.holes.insert(0x1000 * PAGE, PAGE);
+        phys.holes.insert(0x1001 * PAGE, PAGE);
+        phys.holes.insert(0x1002 * PAGE, PAGE);
+        phys.holes.insert(0x1004 * PAGE, 3 * PAGE);
+        phys.holes.insert(0x1008 * PAGE, PAGE);
+
+        // Coalesced range covering 0x1000..0x1003 and overhanging into 0x1004..0x1007.
+        phys.clear_holes(0x1000 * PAGE, 0x1005 * PAGE);
+        assert!(!phys.holes.contains_key(&(0x1000 * PAGE)));
+        assert!(!phys.holes.contains_key(&(0x1001 * PAGE)));
+        assert!(!phys.holes.contains_key(&(0x1002 * PAGE)));
+        assert!(!phys.holes.contains_key(&(0x1004 * PAGE)));
+        assert_eq!(phys.holes.get(&(0x1008 * PAGE)), Some(&PAGE));
+    }
+
+    #[test]
+    fn write_physical_splits_runs_across_16mib_window_chunk_boundaries() {
+        assert_eq!(
+            split_window_chunks(254, 5).collect::<Vec<_>>(),
+            vec![(254, 2), (256, 3)]
+        );
+        assert_eq!(
+            split_window_chunks(255, 258).collect::<Vec<_>>(),
+            vec![(255, 1), (256, 256), (512, 1)]
+        );
+        assert_eq!(DEFAULT_WINDOW_CACHE_MB, 512);
+
+        // Allocate a single 20 MiB section (320 pages > WINDOW_CHUNK_PAGES = 256)
+        // and write across the 16 MiB seam using chunk-split cached windows.
+        let sec = allocate_section(WINDOW_CHUNK_PAGES + 4, false).expect("section");
+        let sec_id = sec.id;
+        let pages: Vec<usize> = {
+            let mut table = PAGES.write().unwrap_or_else(|e| e.into_inner());
+            let first = table.next_page;
+            table.next_page += (WINDOW_CHUNK_PAGES + 4) * FRAMES;
+            (0..WINDOW_CHUNK_PAGES + 4)
+                .map(|k| {
+                    let p = first + k * FRAMES;
+                    table.pages.insert(p, Slice { section: sec.clone(), index: k });
+                    p
+                })
+                .collect()
+        };
+        let seam_pages = &pages[WINDOW_CHUNK_PAGES - 2..WINDOW_CHUNK_PAGES + 2];
+        // Straddling a 16 MiB seam returns None from `page_window` so `into_pages`
+        // bounces into chunk-split `write_physical` instead of one-shot `View::map`.
+        if window_cache_max_bytes() > 0 {
+            assert!(page_window(seam_pages, 0, 4 * PAGE).is_none());
+        }
+        let payload: Vec<u8> = (0..3 * PAGE + 123).map(|i| ((i * 13) % 251) as u8).collect();
+        let offset = 777;
+        assert!(write_physical(seam_pages, offset, &payload));
+        if window_cache_max_bytes() > 0 {
+            assert!(window_cache_get(sec_id, 0).is_some(), "chunk 0 cached");
+            assert!(window_cache_get(sec_id, 1).is_some(), "chunk 1 cached");
+        }
+        let seen: Vec<u8> = seam_pages.iter().flat_map(|&p| page_bytes(p)).collect();
+        assert!(seen[..offset].iter().all(|&b| b == 0));
+        assert_eq!(seen[offset..offset + payload.len()], payload);
+        assert!(seen[offset + payload.len()..].iter().all(|&b| b == 0));
+
+        // Cleanup synthetic pages and section.
+        {
+            let mut table = PAGES.write().unwrap_or_else(|e| e.into_inner());
+            for &p in &pages {
+                table.pages.remove(&p);
+            }
+        }
+        drop(sec);
     }
 }

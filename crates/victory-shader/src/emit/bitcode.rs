@@ -5,7 +5,7 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub mod census;
 pub mod opt;
@@ -65,6 +65,13 @@ enum Const {
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
+}
+
+/// LLVM 3.7 `FastMathFlags` bits encoded as the optional 4th operand of
+/// `FUNC_CODE_INST_BINOP` (record code 2).
+pub(crate) mod fast_math {
+    /// `arcp`: allow reciprocal approximation (`1.0 / x` -> native `v_rcp_f32`).
+    pub const ARCP: u8 = 1 << 4;
 }
 
 /// LLVM binary opcodes (the same codes serve the float forms).
@@ -156,6 +163,8 @@ enum Op {
     Phi(Vec<(V, usize)>),
     /// `getelementptr` over the pointee type, from a pointer.
     Gep(Ty, V, Vec<V>),
+    /// Stack allocation `(allocated_ty, count)` in address space 0.
+    Alloca(Ty, V),
     Load(V),
     /// Pointer, value.
     Store(V, V),
@@ -226,6 +235,11 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// LLVM 3.7 fast-math flags (`fast_math::*`) by instruction index.
+    fast_math: HashMap<u32, u8>,
+    /// Instructions whose result is proven to be a finite float in `[-1.0, 1.0]`
+    /// (as `f32` or its `i32` bit pattern), such as `norm_quotient` outputs.
+    unit_floats: HashSet<u32>,
 }
 
 impl Module {
@@ -326,6 +340,14 @@ impl Module {
         }
     }
 
+    /// Marks `v` as a finite float in `[-1.0, 1.0]` (or its `i32` bit pattern)
+    /// for [`Module::bounded`].
+    pub(crate) fn mark_unit_float(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.unit_floats.insert(i);
+        }
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {
@@ -377,11 +399,10 @@ impl Module {
     }
 
     /// Notes what instruction `v` is for (see [`Tag`]); only when modules
-    /// are counted, except clamps, which the clean-up keeps one per use
-    /// (`opt`, [`opt::REUSE`]).
+    /// are counted.
     pub fn tag(&mut self, v: V, tag: Tag) {
         if let V::Inst(i) = v
-            && (tag == Tag::Clamp || census::enabled())
+            && census::enabled()
         {
             self.tags.insert(i, tag);
         }
@@ -420,6 +441,13 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+    pub fn bin_fast(&mut self, block: usize, op: Bin, a: V, b: V, flags: u8) -> V {
+        let v = self.bin(block, op, a, b);
+        if flags != 0 && let V::Inst(i) = v {
+            self.fast_math.insert(i, flags);
+        }
+        v
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -470,6 +498,11 @@ impl Module {
         let ty = self.ptr_in(elem, space);
         let zero = self.i32(0);
         self.push(block, ty, Op::Gep(arr, ptr, vec![zero, index]))
+    }
+    pub fn alloca(&mut self, block: usize, elem: Ty) -> V {
+        let ptr = self.ptr(elem);
+        let one = self.i32(1);
+        self.push(block, ptr, Op::Alloca(elem, one))
     }
     pub fn load(&mut self, block: usize, ptr: V) -> V {
         let TypeDef::Ptr(ty, _) = self.types[self.type_of(ptr).0 as usize] else {
@@ -840,7 +873,10 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => match self.fast_math.get(&i).copied().unwrap_or(0) {
+                        0 => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                        flags => w.record(2, &[rel(*a), rel(*b), *op as u64, u64::from(flags)]),
+                    },
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -866,6 +902,19 @@ impl Module {
                         r.extend([0, u64::from(ty.0), rel(*p)]);
                         r.extend(idx.iter().map(|&i| rel(i)));
                         w.record(43, &r);
+                    }
+                    // Alignment 4 (log2 + 1 = 3) with explicit-type flag (1 << 6).
+                    Op::Alloca(elem, count) => {
+                        let count_ty = self.type_of(*count);
+                        w.record(
+                            19,
+                            &[
+                                u64::from(elem.0),
+                                u64::from(count_ty.0),
+                                u64::from(abs(*count)),
+                                3 | (1 << 6),
+                            ],
+                        );
                     }
                     // Alignment 4 (log2 + 1), not volatile.
                     Op::Load(p) => w.record(20, &[rel(*p), u64::from(inst.ty.0), 3, 0]),
@@ -914,7 +963,7 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
             f(*a);
             f(*b);
         }
-        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => f(*v),
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Alloca(_, v) | Op::Load(v) => f(*v),
         Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
             f(*a);
             f(*b);

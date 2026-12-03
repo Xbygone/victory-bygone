@@ -9,7 +9,6 @@ publish.workspace = true
 
 [dependencies]
 victory-core.workspace = true
-victory-formats.workspace = true
 victory-pe.workspace = true
 victory-loader.workspace = true
 victory-hle.workspace = true

@@ -17,7 +17,7 @@
 
 #[cfg(windows)]
 mod ambient;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod capture;
 #[cfg(windows)]
 mod compose;
@@ -31,16 +31,22 @@ mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
-pub mod external;
-#[cfg(windows)]
 mod draw;
 pub mod dxgi;
+#[cfg(windows)]
+pub mod dxr;
+#[cfg(windows)]
+pub mod external;
 pub mod fence;
 pub mod frame;
-#[cfg(windows)]
-pub mod fsr_fg;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
+#[cfg(windows)]
+pub(crate) mod gpu_bcpack;
+#[cfg(windows)]
+pub(crate) mod gpu_detile;
+#[cfg(windows)]
+mod heap_worker;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
@@ -48,13 +54,17 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
-mod port;
+mod inplace_sections;
 #[cfg(windows)]
-mod port_cbv;
+pub mod port;
 #[cfg(windows)]
 pub mod port_descriptors;
 #[cfg(windows)]
+mod port_cbv;
+#[cfg(windows)]
 mod port_journal;
+#[cfg(windows)]
+mod port_rt;
 #[cfg(windows)]
 mod land;
 pub mod list;
@@ -67,6 +77,8 @@ mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
+pub mod present;
+#[cfg(windows)]
 mod primitive;
 pub mod query;
 pub mod queue;
@@ -74,6 +86,8 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod rt_diff;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -104,12 +118,24 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
-mod tex_cache;
-#[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use present::{HdrCapabilities, HostDisplayMode, ScreenshotFrame, last_frame, take_screenshot};
+
+/// Whether native GPU compute BCPack decoding is enabled (`VICTORY_GPU_BCPACK=1`).
+#[cfg(windows)]
+pub fn gpu_bcpack_enabled() -> bool {
+    gpu_bcpack::on()
+}
+
+/// Decodes a single BCPack stream on the host GPU using the built-in tables.
+#[cfg(windows)]
+pub fn gpu_bcpack_decode(bc: u8, src: &[u8], dst: &mut [u8]) -> Result<(), String> {
+    gpu_bcpack::decode_gpu(bc, src, dst)
+}
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

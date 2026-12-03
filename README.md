@@ -1,90 +1,140 @@
-# VIctory — Bygone Fork (`bygone-v16`)
+# VIctory-Bygone (`bygone-v18`) — Pure Native 1080p + Hardware DXR 1.1 (AMD RDNA 4 / 16 GB RAM)
 
-An open-source **Xbox Series X|S (Scarlett) GDK & Direct3D 12 compatibility and shader translation layer** for Windows, built on [VIctory](https://github.com/fxceless/victory-fork) and engineered for **AMD RDNA4 GPUs (RX 9000 series)**, **16 GB RAM / 16 GB VRAM systems**, low-latency multi-threaded command submission, and an interactive **Zero-EXE Windows Launcher**.
+**VIctory-Bygone** is a performance- and memory-focused **GPL-3.0** fork of [Marvisak/VIctory](https://github.com/Marvisak/VIctory), built on top of [maren-halv/VIctory-Fast](https://github.com/maren-halv/VIctory-Fast) and community optimizations, tailored specifically for **Pure Native 1080p (`1920x1080`, `1:1` internal render scale)** with **Hardware DirectX Raytracing (DXR Tier 1.1 `RayQuery`)**, **zero FSR / zero Frame Generation**, and **16 GB system RAM stability** on **AMD RDNA 4** (`Radeon RX 9060 XT / 9070 / 9070 XT`).
 
-> **Legal & Clean-Room Notice:** This repository contains **only** clean-room compatibility, HLE, D3D12 translation, shader-compiler, and launcher source code. It ships **zero `.exe` binaries, zero `.dll` files, zero copyrighted game assets, zero keys, and zero dumps**. Everything compiles locally from readable source.
-
----
-
-## Quick Start (Beginner-Friendly — 3 Steps, No Coding Needed)
-
-You do **not** need to write `.bat` files or edit environment variables by hand.
-
-1. **Install Prerequisites (one-time):**
-   - Windows 11 (x64, AVX2 CPU, DirectX 12 GPU)
-   - [Rust toolchain](https://rustup.rs/) + Visual Studio 2022 C++ Build Tools (Desktop development with C++)
-   - *(Optional, for PC keyboard/mouse prompt icons)* [Python 3](https://www.python.org/)
-2. **Open the Zero-EXE Launcher:**
-   - Double-click **`Bygone-Launcher.cmd`** in the repository root.
-   - *(Why `.cmd` + PowerShell WPF instead of an `.exe`? Because every line is plain, inspectable text — no unsigned executables in the repository and no antivirus false positives.)*
-3. **One-Click Setup & Play:**
-   - If `victory.exe` or AMD FidelityFX DLLs aren't installed yet, the launcher shows a setup bar at the top with **`Build victory.exe`** and **`Get FSR DLLs`** buttons.
-   - Click **`Browse`** to select your legally obtained Scarlett title executable, pick a preset (**`Performance`**, **`Balanced`**, or **`Full RTX`**), and click **`Play`**.
-
-All settings are saved automatically to `%LOCALAPPDATA%\VIctory\bygone-launcher.json`, with an optional **`Advanced`** section for shadows, texture budget, cache folder, KBM icon generation, and save backups.
+> **Legal & Asset Policy**
+>
+> **This repository contains zero copyrighted game files, executables, DLLs, shaders, textures, audio, keys, or personal paths.** You must supply your own legally obtained dump outside this repository. Licensed under **GNU General Public License v3.0** ([LICENSE](LICENSE)).
 
 ---
 
-## What's New in `bygone-v16`
+## What's New in `bygone-v18`
 
-### 1. Zero-EXE Bygone Launcher (`Bygone-Launcher.cmd` + `launcher/Bygone-Launcher.ps1`)
-- Clean, minimal Windows WPF GUI with **zero compiled binaries** in the repo and non-blocking process launch.
-- **3 One-Click Presets:** `Performance` (RT Off), `Balanced` (FSR Quality), and `Full RTX` (BVH On).
-- **Simple Core Controls:** Upscaling (`1080p Performance / Balanced / Quality / Native`), FPS Cap, 2× FSR 3 Frame Generation, Ray Tracing (BVH), Borderless Fullscreen, and Keyboard & Mouse + PC Icons, plus a collapsible **Advanced** drawer for setup tools and fine-tuning.
+### 1. Pure Native 1080p (`1:1` Render Scale) — Zero FSR, Zero Frame Generation
+- **100% FSR-Free & FrameGen-Free Codebase:** Removed `fsr_4k.rs`, `fidelityfx.rs`, `fsr_fg.rs`, FidelityFX DLL hooks, and all `VICTORY_FSR_*` / `VICTORY_FRAMEGEN_*` paths so nothing interferes with native rendering or temporal history.
+- **True `1920x1080` Internal Rendering (`VICTORY_OUTPUT=1920x1080`, `VICTORY_RENDER_SCALE=1.0`):**
+  - Patches the output size (`+0x224352b`), back-buffer pool check (`+0x247af25`), and the Series X internal render-scale constant (`+0x28f1e78`, `2/3 -> 1.0`).
+  - Eliminates the blurry `1280x720` internal downscale, temporal ghosting / double silhouettes behind characters, and washed-out lighting caused by mismatched `2/3` console upscaling.
+- **Clean 1080p Display & Swapchain:** `VICTORY_DISPLAY_MODE=1920x1080` reports native 1080p to the title, with `DXGI_MWA_NO_ALT_ENTER` preventing DXGI exclusive-fullscreen freezes on `Alt+Enter`.
 
-### 2. Indoor Dust / Particle Alpha Volume Control (`VICTORY_AMBIENT_ALPHA`)
-- Ported from **lobomfz/VIctory-xmem** (PR #186, GPL-3.0) into `crates/victory-gpu/src/ambient.rs` and `draw.rs`.
-- Bounds indoor atmospheric dust/particle light volumes via `VICTORY_AMBIENT_ALPHA` (default `1.0`), eliminating blown-out or noisy indoor particle haze when running with or without hardware BVH.
+### 2. Native Hardware DXR Tier 1.1 Ray Tracing + AMD RDNA 4 Wave32
+- **Hardware `RayQuery` Acceleration (`VICTORY_NATIVE_RT=1`, `VICTORY_BVH_BUILDER=0`, `VICTORY_AMBIENT=0`):**
+  - Replaces slow software compute BVH traversal (`~10–11 FPS`, `~85 ms` GPU busy) with native D3D12 DXR Tier 1.1 hardware ray tracing (`tier=11`, `ID3D12Device5`), achieving full indoor/outdoor Series X lighting parity (`missing_blas=0`, `normals_oom=0`).
+- **AMD RDNA 4 Wave32 Shader Lowering (`VICTORY_RDNA_WAVE32=2`, `VICTORY_SHADER_OPT=127`, `VICTORY_LEGACY_MUL_PLAIN=1`, `VICTORY_LDS_INIT_HOIST=1`):**
+  - Tuned DXIL emission for RDNA 4 Wave32 occupancy, plain IEEE mul/fmad, and clean water/compute LDS initialization.
+- **GPU Compute Detiler & BCPack Decoder:** Offloads tiled texture detiling and BCPack decompression onto D3D12 compute queues.
 
-### 3. Runtime Zlib Stream Replacement & PC Keyboard/Mouse Icons (`VICTORY_REPLACE_STREAMS`)
-- Ported from **nebb31/ProjectNeptuneVI** (GPL-3.0) into `crates/victory-hle/src/modules/dstorage.rs`.
-- Allows clean, non-destructive runtime replacement of compressed DirectStorage streams (`VICTORY_REPLACE_STREAMS=archive.rpf:offset:path\to\file`) without ever modifying game files on disk.
-- Includes `scripts/make-kbm-icons.py` to generate `input_icons_kbm.gfx` aligned with Bygone's PC control mapping (`Y=F`, `LB=Tab`, `RB=Q`, `RT=LMB`, `LT=RMB`, `B=R`, `X=Space`, `L3=Ctrl`, `R3=C`).
+### 3. 16 GB RAM Zero-OOM & High-Throughput GPU/CPU Pipeline
+- **Eliminated Per-Frame `VICTORY_SEND_OWN` Upload Churn:**
+  - `VICTORY_PORT_CONSTANTS=1` + `VICTORY_PORT_EXPAND=2` + `VICTORY_INPLACE_PRIVATE_MB=256` places eligible 64-bit view/private buffers in-place, cutting `VICTORY_SEND_OWN` from **`121.9 MB/frame (23.2 ms, 3.3 allocs/f)`** down to **`~25 MB/frame (2.26 ms, 0.0 allocs/f)`** (10× faster).
+  - `VICTORY_SEND_SPARE_MB=160` prevents per-frame `CreateCommittedResource` allocation/eviction storms.
+- **Mode-2 Tripwired GPU-Only Copyback (`VICTORY_GPU_ONLY_COPYBACK=2`):** Cuts GPU→CPU readback traffic from `18.4 MB/f` down to `3.3–6.6 MB/f`.
+- **Balanced 16 GB RAM / 16 GB VRAM Residency:**
+  - `VICTORY_CARD_BUFFERS_MIN_KB=64`, `VICTORY_CARD_BUFFERS_MB=2048`, `VICTORY_TEXTURE_BUDGET_MB=2560`, `VICTORY_LEVELS_ON_DEMAND=1`, `VICTORY_WINDOW_KB=512`, `VICTORY_CARD_AWAKE=0`.
+  - Keeps Windows 11 commit flat (`~21.7 GB` total commit, `~11.2 GB` working set, `~10.1 / 15.4 GB` dedicated VRAM) with **zero `0x8007000E` OOM errors**.
+- **Parallel Recording & Submission:** `VICTORY_THIN=1`, `VICTORY_JOIN_PARTS=8`, `VICTORY_UPLOAD_AHEAD=1`, `VICTORY_RELAY=2`, `VICTORY_RELAY_COPY=1`, `VICTORY_PORT_RT=1`, `VICTORY_PORT_DESCRIPTORS=1`, `VICTORY_PORT_GUARD=1`, `VICTORY_PORT_JOURNAL=1`.
 
-### 4. Texture & AMD Radeon Stability Fixes
-- **`VICTORY_LEVELS_ON_DEMAND=0` by default:** Prevents unfilled mip levels from sampling as solid black textures in the open world while staying OOM-free on 16 GB RAM (`VICTORY_CARD_BUFFERS_MB=3072`, `VICTORY_TEXTURE_POOL=0`).
-- **`VICTORY_CARD_AWAKE=0` by default:** Reduces unnecessary CPU wakeups on AMD Radeon GPUs (community finding from `VIctory-Hydra` Issue #8).
-- **Warm Shader Cache Preserved:** `crates/victory-shader` is kept binary-compatible with existing `bygone-v14` RDNA4 shader caches (`%LOCALAPPDATA%\VIctory\cache-bygone-rdna4\shaders`).
-
----
-
-## Core Architecture & Previous Milestones (`v9` – `v14`)
-
-- **Zero-Contention `HostHeap` & Two-Pass Relay (`v9`):** Eliminated 7.7 ms cross-thread `HostHeap` lock convoys (descriptor sync `5.57 ms → 1.94 ms/frame`) and split `victory-relay` landing into critical-path wakeups + background recycling (`19.14 ms → 4.22 ms/frame`).
-- **AMD RDNA4 Screen-Probe Sanitizer & 16 GB RAM Zero-OOM (`v10`):** Filters NaN/Inf and electric blue-violet `CS_ScreenProbes_TemporalResolve` artifacts (PR #29 by **Ahyildiz**), adds 6-core helper thread priority (PR #22), BC7 rotation fix (PR #23), raw buffer clamping (PR #24), and dynamic descriptor heap identity (PR #28).
-- **AMD FSR 3 2× Frame Generation (`v11`):** FidelityFX SDK 2.x DX12 frame interpolation swap chain (`crates/victory-gpu/src/fsr_fg.rs`, adapted from **trustno1-coder/VIctory-NVIDIA**, GPL-3.0) working on AMD Radeon RX 9000 / RDNA4, RDNA3, and RDNA2.
-- **Specular Stand-In & AVX2 Shadow Diffing (`v12`):** `CS_RayMiss` specular reflections stand-in (`VICTORY_AMBIENT_SPECULAR=1`, `VICTORY_AMBIENT_SPECULAR_BOUND=1`), AVX2 256-bit shadow buffer compare (PR #145), lockless texture refresh (PR #59), split-submission descriptor return (PR #223), and console texture formats 189–191 (PR #225).
-- **Native 1080p FSR 4.1.2 & Pooled Upload Buffers (`v13`):** `VICTORY_FSR_1080P=quality|balanced|performance` (`apps/victory/src/fsr_4k.rs`), pooled HostList upload buffers (`VICTORY_UPLOAD_POOL_MB=512`, PR #57), and opt-in persistent PC-linear texture cache (`VICTORY_PC_TEX_CACHE=0` by default).
-- **RAGE 9 Engine LOD/Cull Knobs, Async Opus Audio & Controller-less KBM (`v14`):** Byte-verified Stage 14 engine knobs (`crates/victory-loader/src/engine.rs`, ported from **ToLIManl/VIctory-Hydra**, cutting open-world draw calls by ~48% from `12,400 → 6,415`), dedicated async Opus worker (`VICTORY_APU_ASYNC=1`, ported from **makenomistakesfaster/VIctory-9060xt-v13**), controller-less KBM (`VICTORY_KBM_GTA=1`, `VICTORY_MOUSE_AUTOLOCK=1`), and deadlock-free UI-thread borderless fullscreen with live **`F11` / `Alt+Enter`** toggle.
+### 4. In-Game Performance HUD & Live Debug Menu (`F3` / `F4`)
+- **`F3`:** Cycles HUD (`Off -> Compact -> Full`: FPS, 1% Low, frametime graph, RAM/VRAM usage).
+- **`F4`:** Live arrow-key debug menu (HUD scale/corner, live `VICTORY_AMBIENT` slider, stats reset).
 
 ---
 
-## Building Manually from Command Line
+## Verified Benchmark Results (Real Open World — Series X Mode)
 
+**Test System:** AMD Ryzen 5 7500X3D (6C/12T) • AMD Radeon RX 9060 XT (16 GB VRAM, RDNA 4, DXR Tier 1.1) • **16 GB System RAM** • Windows 11 x64 (`1920x1080`)
+
+| Metric | Before (Software BVH, `1280x720` upscaled) | After (`bygone-v18`, True Native `1920x1080` + DXR 1.1) |
+|---|---|---|
+| **3D Render Resolution** | `1280x720` (temporal ghosting) | **True `1920x1080` (`1:1`, zero ghosting)** |
+| **Ray Tracing Backend** | Software Compute BVH (`VICTORY_BVH_BUILDER=1`) | **Hardware DXR Tier 1.1 (`VICTORY_NATIVE_RT=1`)** |
+| **Heavy Indoor Open World (Jason's House)** | `10.7–11.8 FPS` (`85–93 ms/f`) | **`21.0–21.5 FPS` (`46.5–47.7 ms/f`, `p1 13.8 FPS`)** |
+| **GPU Utilization** | `~47%` (CPU starved) | **`84–87%`** (`0.0 ms` CPU wait on GPU) |
+| **`VICTORY_SEND_OWN` Upload Overhead** | `121.9 MB/f` (`23.2 ms`, `3.3 allocs/f`) | **`25.5 MB/f` (`2.26 ms`, `0.0 allocs/f`)** |
+| **GPU→CPU Readback (`copying back`)** | `18.4 MB/f` (`21.4 ms`) | **`3.3–6.6 MB/f` (`9.6–11.2 ms`)** |
+| **16 GB RAM Commit / VRAM** | `~21–24 GB` commit | **`~21.7 GB` flat commit / `10.1 GB` VRAM (`0` `0x8007000E`)** |
+| **Pipelines Dropped (Warm Cache)** | `0` | **`0` (`25,782` shaders pre-translated)** |
+
+---
+
+## Building & Running
+
+### 1. Build Release Binary
 ```powershell
-# 1. Build release executable -> target\release\victory.exe
-cargo build --release -p victory --locked
-
-# 2. (Optional) Download official AMD FidelityFX SDK 2.3.0 DX12 DLLs
-.\scripts\get-amd-fidelityfx.ps1 -OutDir .\fidelityfx
-
-# 3. Run unit tests
-cargo test --locked -p victory-loader engine
-cargo test --locked -p victory-hle apu
-
-# 4. Verify launcher UI syntax (headless self-test)
-powershell -NoProfile -ExecutionPolicy Bypass -STA -File .\launcher\Bygone-Launcher.ps1 -SelfTest
+cargo build --release --locked -p victory
 ```
 
-### Keyboard & Mouse Controls (`VICTORY_KBM_GTA=1`)
-- **Click inside game window:** Lock mouse for camera look.
-- **`Esc`, `P`, `F2`, or `` ` ``:** Unlock mouse immediately for menus.
-- **`F11` or `Alt+Enter`:** Toggle borderless fullscreen ↔ windowed live.
-- **Core bindings:** `WASD` Move · `Shift` Sprint · `Space` Jump/Vault (`X`) · `F` Enter/Exit Vehicle (`Y`) · `R` Reload/Melee (`B`) · `Tab` Weapon Wheel (`LB`) · `Q` Cover (`RB`) · `LMB` Fire (`RT`) · `RMB` Aim (`LT`) · `Ctrl` Stealth (`L3`) · `C` Look Behind (`R3`).
+### 2. Pre-Translate Shaders (One-Time, Recommended)
+```powershell
+$env:VICTORY_CACHE_DIR = "$env:LOCALAPPDATA\VIctory\cache-bygone-dxr1080"
+$env:VICTORY_NATIVE_RT = "1"
+$env:VICTORY_RDNA_WAVE32 = "2"
+$env:VICTORY_LEGACY_MUL_PLAIN = "1"
+$env:VICTORY_SHADER_OPT = "127"
+$env:VICTORY_LDS_INIT_HOIST = "1"
+.\target\release\victory.exe shaders --jobs 10 "<path-to-your-game-dir>"
+```
+
+### 3. Recommended Series X Native 1080p + DXR 1.1 Launch Profile (16 GB RAM)
+```bat
+set VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-bygone-dxr1080
+set VICTORY_OUTPUT=1920x1080
+set VICTORY_DISPLAY_MODE=1920x1080
+set VICTORY_RENDER_SCALE=1.0
+set VICTORY_BORDERLESS=1
+
+set VICTORY_NATIVE_RT=1
+set VICTORY_BVH_BUILDER=0
+set VICTORY_AMBIENT=0
+set VICTORY_RDNA_WAVE32=2
+set VICTORY_LEGACY_MUL_PLAIN=1
+set VICTORY_SHADER_OPT=127
+set VICTORY_LDS_INIT_HOIST=1
+
+set VICTORY_GPU_ONLY_COPYBACK=2
+set VICTORY_PORT_RT=1
+set VICTORY_PORT_CONSTANTS=1
+set VICTORY_PORT_EXPAND=2
+set VICTORY_INPLACE_PRIVATE_MB=256
+set VICTORY_PORT_DESCRIPTORS=1
+set VICTORY_PORT_GUARD=1
+set VICTORY_PORT_JOURNAL=1
+set VICTORY_SEND_OWN=1
+set VICTORY_SEND_SPARE_MB=160
+set VICTORY_CARD_BUFFERS_MIN_KB=64
+set VICTORY_CARD_BUFFERS_MB=2048
+set VICTORY_TEXTURE_BUDGET_MB=2560
+set VICTORY_LEVELS_ON_DEMAND=1
+set VICTORY_TEXTURE_NO_WAIT=1
+set VICTORY_RELAY=2
+set VICTORY_WIDE_BACK=1
+set VICTORY_CARD_REHASH_RUNS=1
+set VICTORY_JOIN_COPIES=1
+set VICTORY_INDIRECT_WINDOW=1
+set VICTORY_RELAY_COPY=1
+set VICTORY_CARD_STEPS=2
+set VICTORY_INDIRECT_BATCH=2
+set VICTORY_MAP_THREADS=1
+set VICTORY_TITLE_PRIORITIES=0
+set VICTORY_CARD_AWAKE=0
+set VICTORY_SHOW_AFTER=1
+set VICTORY_THIN=1
+set VICTORY_JOIN_PARTS=8
+set VICTORY_UPLOAD_AHEAD=1
+set VICTORY_WINDOW_KB=512
+set VICTORY_PIPELINE_WAIT_MS=50
+set VICTORY_LOG=warn
+
+victory.exe run "<path-to-your-title.exe>" --console series-x --execute
+```
 
 ---
 
 ## Credits & License
 
-- Built on upstream **VIctory** and community GPL-3.0 research by **fxceless**, **beloooo**, **Geckomacabre**, **Ahyildiz**, **Indy2l**, **CuteBooty**, **lichenlang89**, **wike1701**, **DexNom**, **trustno1-coder**, **ToLIManl**, **makenomistakesfaster**, **lobomfz**, **nebb31**, **mutlusinan**, **Aggjeau**, and contributors.
-- Licensed under **GNU General Public License v3.0 or later** — see [LICENSE](LICENSE).
+Licensed under **GNU General Public License v3.0** ([LICENSE](LICENSE)).
+
+Built upon the work of the VIctory open-source community:
+- **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)** — core loader, HLE runtime, D3D12 backend, and shader recompiler.
+- **[maren-halv/VIctory-Fast](https://github.com/maren-halv/VIctory-Fast)** — Native DXR 1.1 `RayQuery` backend, RDNA 4 Wave32 lowering, GPU compute detiler & BCPack, Mode-2 tripwired copyback, `VICTORY_PORT_EXPAND`, `resolution.rs`, and F3/F4 live HUD.
+- **ReTerryDavis/ReVIctory**, **lobomfz/VIctory-xmem**, **eikkapine/victory-amd**, **fxceless**, and all upstream VIctory contributors.

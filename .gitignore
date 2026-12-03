@@ -24,7 +24,6 @@
 /extracted/
 /cache/
 /out/
-/fidelityfx/
 
 # Executables, libraries, symbols
 *.exe
@@ -51,7 +50,6 @@
 *.dat
 *.pak
 *.rpf
-*.gfx
 *.dds
 *.ktx
 *.ktx2

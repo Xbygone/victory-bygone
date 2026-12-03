@@ -84,19 +84,27 @@ pub(super) trait Work: Send {
     }
     /// Does it. `forced`: its wait was not met.
     fn go(self, forced: bool);
-    /// Renderer port #7: mark taken when an entry is pushed into the line.
+    /// Renderer port #7 (`crate::port_journal`): a mark taken when an entry is
+    /// put in the line (by the thread that puts it, before the line's lock):
+    /// the round of the heaps' records begun after that. 0: none.
     fn mark_now() -> u64 {
         0
     }
-    /// Mark taken when a wait goes or is taken along.
+    /// A mark taken when a wait goes or is taken along (on our thread): a
+    /// round that begins after.
     fn mark_later() -> u64 {
         0
     }
-    /// Whether this wait may have been met by a CPU memory write.
+    /// Whether what its queue has behind this wait may have been written
+    /// only just before the wait was met (by the CPU, which writes, then
+    /// meets the wait): it was met in memory. A wait met by a bottom-of-pipe
+    /// write of a flight or of the submission it is taken along with is the
+    /// card's order, not the CPU's.
     fn raises(&self) -> bool {
         true
     }
-    /// Told just before [`Work::go`] of a submission: highest mark needed.
+    /// Told just before [`Work::go`] of a submission: the highest mark of
+    /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
 }
 
@@ -104,6 +112,7 @@ struct Entry<W> {
     number: u64,
     queue: usize,
     what: W,
+    /// [`Work::mark_now`] when it was put in the line.
     mark: u64,
 }
 
@@ -122,7 +131,9 @@ struct State<W> {
     /// Presents and submissions in the line or being done.
     presents: usize,
     runs: usize,
-    /// Per queue, the highest [`Work::mark_later`] of waits it went past.
+    /// Per queue, the highest [`Work::mark_later`] of the waits it went past:
+    /// what is behind a wait may have been written only before the wait was
+    /// met, not before it was put in the line.
     floors: Vec<(usize, u64)>,
 }
 
@@ -273,7 +284,10 @@ impl<W: Work> Lane<W> {
                 }
                 (state.asked, state.next)
             };
-            self.look(limit);
+            // `CPU-09`: head selection respects `limit` so `drain()` advances
+            // `state.served` promptly, while coalescing dynamically picks up
+            // newly arrived same-queue submissions while the GPU is busy.
+            while self.step(limit, true) {}
             let mut state = self.lock();
             state.served = state.served.max(asked);
             drop(state);
@@ -283,14 +297,14 @@ impl<W: Work> Lane<W> {
 
     /// Does what is free to run of the entries before number `limit`.
     pub(super) fn look(&self, limit: u64) {
-        while self.step(limit) {}
+        while self.step(limit, false) {}
     }
 
-    /// Inserts unfolded `parts` of `entry` back into `state` at its original
-    /// sequence position (`number`), keeping `state.runs` accurate.
-    fn insert_unfolded(state: &mut State<W>, number: u64, queue: usize, old_runs: usize, mark: u64, parts: Vec<W>) {
-        let at = state.items.iter().position(|e| e.number > number).unwrap_or(state.items.len());
-        state.runs -= old_runs;
+    /// The parts of `entry`, which stands for them, in place `at`.
+    fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
+        let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
+        let parts = entry.what.unfold();
+        state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
             state.items.insert(at + i, Entry { number, queue, what, mark });
@@ -299,7 +313,7 @@ impl<W: Work> Lane<W> {
 
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
-    fn step(&self, limit: u64) -> bool {
+    fn step(&self, limit: u64, join_beyond_limit: bool) -> bool {
         // Each queue's first entry, oldest first.
         let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
         // Whether one of them stands for others not known yet.
@@ -350,46 +364,46 @@ impl<W: Work> Lane<W> {
             entry
         };
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
+        // The highest mark of what it is made of (renderer port #7).
         let mut mark = entry.mark;
         if entry.what.ask().is_some() && !entry.what.folded() && entry.what.raises() {
+            // A wait that goes: what its queue has behind it was written
+            // before it was met, which is now at the latest.
             let later = W::mark_later();
             self.lock().raise(entry.queue, later);
         }
         if entry.what.folded() {
-            // Unfold outside `self.lock()` so `detach_parts()` / host list
-            // work never stalls `victory-list-*` threads inside `wake()`.
-            let (number, queue, old_runs) = (entry.number, entry.queue, usize::from(entry.what.runs()));
-            let parts = entry.what.unfold();
+            // Its parts take its place: behind everything before it, before
+            // everything after it (they share its number; the first of them
+            // is found first).
             let mut state = self.lock();
             state.running = None;
-            Self::insert_unfolded(&mut state, number, queue, old_runs, mark, parts);
+            let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
+            Self::unfold(&mut state, at, entry);
             drop(state);
             self.moved.notify_all();
             return true;
         }
         // What follows it in its queue, if that can go with it. (Nobody else
         // takes anything out, and what comes in goes to the end.)
+        let join_limit = if join_beyond_limit { u64::MAX } else { limit };
         while runs > 0 && !forced {
             let next = {
                 let mut state = self.lock();
-                let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
-                at.and_then(|at| state.items.remove(at))
+                let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < join_limit);
+                at.and_then(|at| Some((at, state.items.remove(at)?)))
             };
-            let Some(next) = next else {
+            let Some((at, next)) = next else {
                 break;
             };
             // (Back where it was: parts of one submission share a number.)
             if next.what.folded() {
                 let free = next.what.ask().is_none_or(|ask| W::met(&ask));
+                let mut state = self.lock();
                 if free {
-                    let (number, queue, old_runs, nmark) = (next.number, next.queue, usize::from(next.what.runs()), next.mark);
-                    let parts = next.what.unfold();
-                    let mut state = self.lock();
-                    Self::insert_unfolded(&mut state, number, queue, old_runs, nmark, parts);
+                    Self::unfold(&mut state, at, next);
                     continue;
                 }
-                let mut state = self.lock();
-                let at = state.items.iter().position(|e| e.number > next.number).unwrap_or(state.items.len());
                 state.items.insert(at, next);
                 break;
             }
@@ -405,9 +419,7 @@ impl<W: Work> Lane<W> {
                     }
                 }
                 Err(what) => {
-                    let mut state = self.lock();
-                    let at = state.items.iter().position(|e| e.number > number).unwrap_or(state.items.len());
-                    state.items.insert(at, Entry { number, queue, what, mark: theirs });
+                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
                     break;
                 }
             }
@@ -443,8 +455,16 @@ enum Job {
     /// the parts of it are known when they are.
     Lists(usize, Recordings),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
-    /// begin in the order, and the signals given behind them.
-    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
+    /// begin in the order, the signals given behind them, and incremental
+    /// sorted title-memory write ranges for O(next) [`crate::host::joinable_with`].
+    Joined(
+        usize,
+        Vec<crate::list::Detached>,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<(usize, u64)>,
+        Vec<(usize, usize)>,
+    ),
     /// A signal of the queue's.
     Signal(usize, u64),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
@@ -478,28 +498,6 @@ impl Work for Job {
         }
     }
 
-    fn mark_now() -> u64 {
-        if crate::port_journal::on() { crate::descriptor::round_after_now() } else { 0 }
-    }
-
-    fn mark_later() -> u64 {
-        if crate::port_journal::on() { crate::descriptor::round_after_now() } else { 0 }
-    }
-
-    fn raises(&self) -> bool {
-        if !crate::port_journal::on() {
-            return true;
-        }
-        match self {
-            Job::Value(wait) => wait.met(),
-            _ => true,
-        }
-    }
-
-    fn marked(&mut self, mark: u64) {
-        crate::port_journal::set_mark(mark);
-    }
-
     fn folded(&self) -> bool {
         matches!(self, Job::Lists(..))
     }
@@ -524,9 +522,38 @@ impl Work for Job {
         }
     }
 
+    fn mark_now() -> u64 {
+        if crate::port_journal::on() { crate::descriptor::round_after_now() } else { 0 }
+    }
+
+    fn mark_later() -> u64 {
+        // (Asked for now: the round runs while the lane does what is before
+        // the part behind the wait.)
+        if crate::port_journal::on() { crate::descriptor::round_after_now() } else { 0 }
+    }
+
+    fn raises(&self) -> bool {
+        // (Without the switch no mark is taken: the memory is not read.)
+        if !crate::port_journal::on() {
+            return true;
+        }
+        match self {
+            Job::Value(wait) => wait.met(),
+            &Job::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
+            _ => true,
+        }
+    }
+
+    fn marked(&mut self, mark: u64) {
+        crate::port_journal::set_mark(mark);
+    }
+
     fn met(ask: &Ask) -> bool {
         match ask {
-            &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
+            &Ask::Wait(fence, value) => {
+                crate::fence::completed(fence as This) >= value
+                    || (crate::host::late() && crate::host::late_signalled(fence, value))
+            }
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -542,16 +569,22 @@ impl Work for Job {
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
         let (most, most_lists) = crate::host::joins();
-        if most < 2 {
+        // `CPU-09`/`R3-D`: kick a single queued submission immediately when the GPU
+        // is idle, but coalesce consecutive submissions whenever a flight is active
+        // OR multiple submissions are already queued behind this one.
+        if !should_join_parts(most, crate::host::flying(), QUEUED.load(Relaxed)) {
             return Err(next);
         }
         // Nothing but waits and signals that a submission may follow.
-        let (count, lists, signals) = match self {
-            Job::Run(_, lists, order) => (1, (&*lists, &*order), &[][..]),
-            Job::Joined(_, lists, order, parts, signals) => (1 + parts.len(), (&*lists, &*order), &signals[..]),
+        let (count, lists, signals, cached_written) = match self {
+            Job::Run(_, lists, order) => (1, (&*lists, &*order), &[][..], None),
+            Job::Joined(_, lists, order, parts, signals, written) => {
+                (1 + parts.len(), (&*lists, &*order), &signals[..], Some(written.as_slice()))
+            }
             _ => return Err(next),
         };
         let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
+        let mut init_written: Option<Vec<(usize, usize)>> = None;
         match &next {
             Job::Value(wait) => {
                 let met = wait.met()
@@ -562,23 +595,52 @@ impl Work for Job {
                 }
             }
             &Job::Wait(fence, value) => {
-                if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                if crate::fence::completed(fence as This) < value
+                    && !(crate::host::late() && crate::host::late_signalled(fence, value))
+                    && !signals.iter().any(|&(f, v)| f == fence && v >= value)
+                {
                     return Err(next);
                 }
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
+                if count >= most || lists.1.len() + runs.len() > most_lists {
+                    return Err(next);
+                }
+                let ok = match cached_written {
+                    Some(written) => crate::host::joinable_with(written, &runs),
+                    None => {
+                        let ahead: Vec<&crate::host::HostList> = hosts().collect();
+                        let mut written = Vec::new();
+                        crate::host::collect_written_ranges(&ahead, &mut written);
+                        let ok = crate::host::joinable_with(&written, &runs);
+                        if ok {
+                            init_written = Some(written);
+                        }
+                        ok
+                    }
+                };
+                if !ok {
                     return Err(next);
                 }
             }
             Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
-        let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
-            Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
-            Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
+        let (queue, mut lists, mut order, mut parts, mut signals, mut written) = match taken {
+            Job::Run(queue, lists, order) => {
+                let written = init_written.unwrap_or_else(|| {
+                    let ahead: Vec<&crate::host::HostList> = order.iter().map(|&i| lists[i].host()).collect();
+                    let mut w = Vec::new();
+                    crate::host::collect_written_ranges(&ahead, &mut w);
+                    w
+                });
+                (queue, lists, order, Vec::new(), Vec::new(), written)
+            }
+            Job::Joined(queue, lists, order, parts, signals, written) => {
+                (queue, lists, order, parts, signals, written)
+            }
             other => {
                 *self = other;
                 return Err(next);
@@ -587,6 +649,8 @@ impl Work for Job {
         let run = matches!(next, Job::Run(..));
         match next {
             Job::Run(_, more, then) => {
+                let added: Vec<&crate::host::HostList> = then.iter().map(|&i| more[i].host()).collect();
+                crate::host::collect_written_ranges(&added, &mut written);
                 parts.push(order.len());
                 order.extend(then.into_iter().map(|i| i + lists.len()));
                 lists.extend(more);
@@ -595,7 +659,7 @@ impl Work for Job {
             Job::Signal(fence, value) => signals.push((fence, value)),
             _ => {}
         }
-        *self = Job::Joined(queue, lists, order, parts, signals);
+        *self = Job::Joined(queue, lists, order, parts, signals, written);
         Ok(run)
     }
 
@@ -628,7 +692,7 @@ impl Work for Job {
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
-            Job::Joined(queue, lists, order, parts, signals) => {
+            Job::Joined(queue, lists, order, parts, signals, _) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || {
@@ -665,9 +729,18 @@ impl Work for Job {
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }
+        // (The mark was this submission's alone.)
         crate::port_journal::set_mark(0);
         STATS[BUSY].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
+}
+
+/// Whether `Job::take_along` should coalesce adjacent submissions on the same queue:
+/// requires `VICTORY_JOIN_PARTS >= 2` and either an active GPU flight (`flying`)
+/// or multiple submissions already queued (`queued >= 2`) so a cold GPU kick is
+/// never delayed for a single submission while back-to-back submissions still merge.
+fn should_join_parts(most: usize, flying: bool, queued: u64) -> bool {
+    most >= 2 && (flying || queued >= 2)
 }
 
 static LANE: Lane<Job> = Lane::new();
@@ -695,11 +768,32 @@ const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
 
+fn default_runs_most(limited_ram: bool) -> usize {
+    if limited_ram { 32 } else { 64 }
+}
+
+fn effective_runs_most(configured: usize, pressured: bool, critical: bool) -> usize {
+    // A full frame queues ~28 submissions; keep at least 48 under non-critical
+    // RAM pressure (never slashing 64 -> 32) to prevent `wait_runs` stalls and
+    // preserve `VICTORY_JOIN_PARTS` batching.
+    if critical {
+        configured.min(16).max(1)
+    } else if pressured {
+        configured.min(48).max(1)
+    } else {
+        configured.max(1)
+    }
+}
+
 /// How many submissions may be in the line when a submit call returns
-/// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
+/// (`VICTORY_SUBMIT_DEPTH`; defaults to 32 on <=32 GB RAM hosts, 64 otherwise).
 fn runs_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("VICTORY_SUBMIT_DEPTH").unwrap_or(64).max(1))
+    *MOST.get_or_init(|| {
+        number("VICTORY_SUBMIT_DEPTH")
+            .unwrap_or_else(|| default_runs_most(crate::residency::limited_host_ram()))
+            .max(1)
+    })
 }
 
 /// How many presents may be in the line when a present call returns
@@ -836,10 +930,15 @@ pub(super) fn submit(this: This, lists: &[This]) {
 
 /// Waits for room in the line, with `queued` submissions in it.
 fn room(queued: u64) {
-    if queued > runs_most() as u64 {
+    let limit = effective_runs_most(
+        runs_most(),
+        crate::residency::pressured(),
+        crate::residency::critical_commit(),
+    );
+    if queued > limit as u64 {
         let began = Instant::now();
         let _waiting = crate::timeline::span("a submission waits for room in the line");
-        LANE.wait_runs(runs_most());
+        LANE.wait_runs(limit);
         STATS[ROOM].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     }
 }
@@ -1017,10 +1116,72 @@ mod tests {
                 }
             }
         }
+        fn mark_now() -> u64 {
+            NOW.get()
+        }
+        fn mark_later() -> u64 {
+            LATER.get()
+        }
+        fn marked(&mut self, mark: u64) {
+            let name = match self {
+                T::Run(name, _) | T::Slow(name, ..) => name.to_string(),
+                T::Group(names, ..) => names.join("+"),
+                _ => "?".into(),
+            };
+            MARKS.with(|m| m.borrow_mut().push((name, mark)));
+        }
     }
 
     thread_local! {
         static FORCED_HERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// What [`Work::mark_now`] and [`Work::mark_later`] give in a test.
+        static NOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// The marks submissions were done with, by name.
+        static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Renderer port #7: a submission is done with the mark taken when it
+    /// was put in the line, or, behind a wait of its queue, at least the one
+    /// taken when that wait went (what is behind a wait may be written only
+    /// before it is met); one taken along with others, the highest of all.
+    #[test]
+    fn a_submission_needs_what_was_written_before_it_and_its_queues_waits() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let f = fence();
+        let run = |name| T::Run(name, log.clone());
+        NOW.set(5);
+        lane.push(1, [run("a")]);
+        NOW.set(6);
+        lane.push(1, [T::Wait(f, 1), run("b")]);
+        look(&lane);
+        assert_eq!(MARKS.take(), [("a".to_string(), 5)], "b stands at its wait");
+        // The wait is met later; what b reads may have been written just
+        // before that.
+        LATER.set(9);
+        crate::fence::set(f as This, 1);
+        look(&lane);
+        assert_eq!(MARKS.take(), [("b".to_string(), 9)]);
+        // Another queue went past no wait; this one did, for good.
+        NOW.set(7);
+        lane.push(2, [run("c")]);
+        NOW.set(3);
+        lane.push(1, [run("d")]);
+        look(&lane);
+        assert_eq!(MARKS.take(), [("c".to_string(), 7), ("d".to_string(), 9)]);
+        // Taken along: a met wait between two parts raises them both.
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        NOW.set(10);
+        LATER.set(12);
+        lane.push(3, [part("x"), T::Wait(f, 1), part("y")]);
+        look(&lane);
+        assert_eq!(MARKS.take(), [("x+y".to_string(), 12)]);
+        // A present is no submission: it is told no mark.
+        lane.push(3, [T::Present("present", log.clone())]);
+        look(&lane);
+        assert!(MARKS.take().is_empty());
+        assert_eq!(*log.lock().unwrap(), ["a", "b", "c", "d", "x+y", "present"]);
     }
 
     fn fence() -> usize {
@@ -1161,5 +1322,36 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn submit_depth_throttles_under_ram_pressure() {
+        assert_eq!(super::default_runs_most(true), 32);
+        assert_eq!(super::default_runs_most(false), 64);
+        assert_eq!(super::effective_runs_most(64, false, false), 64);
+        assert_eq!(super::effective_runs_most(64, true, false), 48);
+        assert_eq!(super::effective_runs_most(32, true, false), 32);
+        assert_eq!(super::effective_runs_most(32, true, true), 16);
+        assert_eq!(super::effective_runs_most(4, true, true), 4);
+    }
+
+    #[test]
+    fn pressured_runs_most_floors_at_least_48() {
+        // Non-critical RAM pressure must never slash a 64-submission depth down to 32.
+        assert!(super::effective_runs_most(64, true, false) >= 48);
+        assert!(super::effective_runs_most(128, true, false) >= 48);
+        assert_eq!(super::effective_runs_most(48, true, false), 48);
+    }
+
+    #[test]
+    fn join_parts_policy_coalesces_back_to_back_without_delaying_cold_kick() {
+        assert!(!super::should_join_parts(1, true, 10));
+        assert!(!super::should_join_parts(4, false, 1));
+        assert!(super::should_join_parts(4, true, 1));
+        assert!(super::should_join_parts(4, false, 2));
+        assert_eq!(crate::host::default_join_parts(None), 4);
+        assert_eq!(crate::host::default_join_parts(Some(1)), 1);
+        assert_eq!(crate::host::default_join_parts(Some(0)), 1);
+        assert_eq!(crate::host::default_join_parts(Some(8)), 8);
     }
 }

@@ -25,10 +25,9 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy, diagnostics build
-        run: cargo clippy --workspace --all-targets --all-features --locked
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # Includes xtask's repository_passes_policy, the asset-policy check.
-      # Skip the 3 D3D12 hardware-GPU tests that fail on GitHub's headless WARP adapter.
       - name: Tests
-        run: cargo test --workspace --locked -- --skip indirect::tests::host_list_budget_starts_empty_at_each_submission --skip indirect::tests::warp_batch_charges_every_execution --skip pipeline::host::tests::depth_bounds_pipeline_loads_and_filters_draws
+        run: cargo test --workspace --locked

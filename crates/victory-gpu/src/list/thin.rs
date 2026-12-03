@@ -64,9 +64,9 @@ pub(crate) fn wanted() -> bool {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    dxr_ops: Vec<crate::dxr::DxrOp>,
     closed: bool,
     submitted: bool,
-    has_ops: bool,
 }
 
 impl Drop for Front {
@@ -85,6 +85,17 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        self.dxr_ops.clear();
+    }
+
+    /// Appends a native DXR operation to this list's thin stream in exact
+    /// command-recording order with zero global mutex contention.
+    fn put_dxr_op(&mut self, op: crate::dxr::DxrOp) {
+        if self.closed || self.recording.is_none() {
+            return;
+        }
+        self.dxr_ops.push(op);
+        self.put(DXR_OP, &[]);
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -93,7 +104,6 @@ impl Front {
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
-        self.has_ops = false;
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -101,9 +111,6 @@ impl Front {
     fn put(&mut self, op: u64, args: &[u64]) {
         if self.closed || self.recording.is_none() {
             return;
-        }
-        if op != RESET && op != CLOSE {
-            self.has_ops = true;
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
@@ -117,7 +124,6 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        self.has_ops = true;
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -136,6 +142,61 @@ impl Front {
         }
     }
 
+    /// Serializes `count` console `BarrierGroup` descriptors (and their inline
+    /// barrier structs) into the thin stream so translation threads can decode
+    /// them without reading guest memory after the call returns.
+    fn put_barrier_groups(&mut self, count: u32, groups: *const u8) {
+        if self.closed || self.recording.is_none() || count == 0 {
+            return;
+        }
+        const MAX_BARRIERS_PER_GROUP: u32 = 4096;
+        if groups.is_null() {
+            self.put(BARRIER_GROUPS, &[u64::from(count), 1]);
+            return;
+        }
+        // SAFETY: the title passes `count` `BarrierGroup` headers.
+        let slice = unsafe {
+            std::slice::from_raw_parts(groups.cast::<super::BarrierGroup>(), count as usize)
+        };
+        let valid = slice.iter().all(|g| {
+            super::barrier_group_item_bytes(g.kind).is_some()
+                && g.count <= MAX_BARRIERS_PER_GROUP
+                && (g.count == 0 || !g.barriers.is_null())
+        });
+        if !valid {
+            self.put(BARRIER_GROUPS, &[u64::from(count), 1]);
+            return;
+        }
+        let at = self.words.len();
+        self.words.push(0);
+        self.words.push(u64::from(count));
+        self.words.push(0); // opaque = 0
+        for g in slice {
+            self.words.push(u64::from(g.kind) | (u64::from(g.count) << 32));
+            if g.count > 0
+                && let Some(item_bytes) = super::barrier_group_item_bytes(g.kind)
+            {
+                let total_bytes = g.count as usize * item_bytes;
+                let from = self.words.len();
+                self.words.resize(from + total_bytes.div_ceil(8), 0);
+                // SAFETY: `g.barriers` is non-null with `g.count` plain barrier structs;
+                // `self.words[from..]` holds `total_bytes`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        g.barriers,
+                        self.words.as_mut_ptr().add(from).cast::<u8>(),
+                        total_bytes,
+                    );
+                }
+            }
+        }
+        let len = (self.words.len() - at - 1) as u64;
+        self.words[at] = BARRIER_GROUPS | (len << 16);
+        if self.words.len() >= CHUNK {
+            self.hand_over();
+        }
+    }
+
     fn hand_over(&mut self) {
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() {
@@ -143,10 +204,11 @@ impl Front {
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
+        let dxr_ops = std::mem::take(&mut self.dxr_ops);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
-            inner.chunks.push_back(words);
+            inner.chunks.push_back((words, dxr_ops));
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
@@ -157,15 +219,6 @@ impl Front {
 
     fn close(&mut self) {
         if self.closed {
-            return;
-        }
-        if !self.has_ops {
-            self.words.clear();
-            self.closed = true;
-            if let Some(recording) = &self.recording {
-                recording.done.store(true, Release);
-                recording.moved.notify_all();
-            }
             return;
         }
         self.put(CLOSE, &[]);
@@ -179,6 +232,10 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
+/// Maximum idle backing lists retained in [`BACKS`] (trimmed from 384 -> 128
+/// to cut idle host CPU RAM while covering burst recording concurrency).
+const BACKS_CAP: usize = 128;
+
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
@@ -186,6 +243,10 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// recordings let go of in the middle.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+#[cfg(feature = "diagnostics")]
+static OP_NS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+#[cfg(feature = "diagnostics")]
+static OP_CNT: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -204,11 +265,13 @@ pub(crate) struct Recording {
 
 #[derive(Default)]
 struct Inner {
-    chunks: VecDeque<Vec<u64>>,
+    chunks: VecDeque<(Vec<u64>, Vec<crate::dxr::DxrOp>)>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
+    /// The title needs the open back list for a synchronous host API call.
+    waiting_for_back: bool,
     /// The list of ours (0: none yet).
     back: usize,
     /// That list was closed by the stream.
@@ -246,19 +309,41 @@ impl Recording {
     /// Translates what there is.
     fn run(&self) {
         loop {
-            let (chunk, back) = {
+            let (chunk, chunk_dxr_ops, back) = {
                 let mut inner = held(&self.inner);
-                let Some(chunk) = inner.chunks.pop_front() else {
+                let Some((chunk, chunk_dxr_ops)) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
+                    if inner.waiting_for_back {
+                        self.moved.notify_all();
+                    }
                     return;
                 };
+                if inner.back == 0
+                    && inner.chunks.is_empty()
+                    && chunk_dxr_ops.is_empty()
+                    && chunk.len() == 3
+                    && chunk[0] == (RESET | (1 << 16))
+                    && chunk[2] == CLOSE
+                {
+                    let pipeline = chunk[1] as This;
+                    inner.closed = true;
+                    inner.scheduled = false;
+                    self.done.store(true, Release);
+                    self.moved.notify_all();
+                    drop(inner);
+                    crate::pipeline::bound(pipeline);
+                    give_back(vec![chunk]);
+                    STATS[2].fetch_add(1, Relaxed);
+                    crate::queue::line_moved();
+                    return;
+                }
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, inner.back as This)
+                (chunk, chunk_dxr_ops, inner.back as This)
             };
             let began = std::time::Instant::now();
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            let (calls, closed) = translate(back, &chunk, chunk_dxr_ops, || self.abandoned.load(Acquire));
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
@@ -280,21 +365,27 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        give_back(
+            inner
+                .chunks
+                .drain(..)
+                .map(|(words, _)| words)
+                .chain(std::mem::take(&mut inner.kept))
+                .collect(),
+        );
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            let cap = if crate::residency::limited_host_ram() { 256 } else { 384 };
             let mut backs = held(&BACKS);
-            if backs.len() < cap {
+            if backs.len() < BACKS_CAP {
                 backs.push(inner.back);
             } else {
                 drop(backs);
-                // SAFETY: created via `Box::into_raw(super::boxed(...))` in
-                // `back_list`, closed above, and unreferenced by any queue.
+                // SAFETY: `back_list` allocates this `List` with `Box::into_raw`
+                // and nothing else references it once its `Recording` drops.
                 unsafe { drop(Box::from_raw(inner.back as *mut List)) };
             }
         }
@@ -311,16 +402,14 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
-/// A list of ours, closed.
+/// A backing list of ours, without an open host list until `RESET` runs.
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
-    list
+    Box::into_raw(super::boxed_closed(kind)).cast_const().cast()
 }
 
 fn start() {
@@ -381,6 +470,31 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
+    #[cfg(feature = "diagnostics")]
+    {
+        let mut ops: Vec<(u64, u64, usize)> = (0..64)
+            .filter_map(|op| {
+                let ns = OP_NS[op].swap(0, Relaxed);
+                let cnt = OP_CNT[op].swap(0, Relaxed);
+                (ns > 0).then_some((ns, cnt, op))
+            })
+            .collect();
+        ops.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let top: Vec<String> = ops
+            .into_iter()
+            .take(8)
+            .map(|(ns, cnt, op)| {
+                format!(
+                    "op{op}={:.1}ms({:.0}/f)",
+                    ns as f64 / (frames * 1e6),
+                    cnt as f64 / frames
+                )
+            })
+            .collect();
+        if !top.is_empty() {
+            tracing::info!("list::thin top ops/f: {}", top.join(", "));
+        }
+    }
 }
 
 #[inline]
@@ -390,6 +504,13 @@ fn front<'a>(this: This) -> &'a mut Front {
     unsafe { &mut (*this.cast_mut().cast::<List>()).thin }
 }
 
+/// Queues a native DXR operation onto a `VICTORY_THIN=1` front-end list's
+/// local command stream without touching any global mutex.
+pub(super) fn queue_dxr_op(this: This, op: crate::dxr::DxrOp) {
+    front(this).put_dxr_op(op);
+}
+
+/// Lets a host API record at the current position of the title's open list.
 /// The caller is the sole writer of this list until its API call returns.
 /// Only preceding chunks of this recording have to finish translation.
 pub(crate) fn for_external(this: This) -> Option<This> {
@@ -407,9 +528,28 @@ pub(crate) fn for_external(this: This) -> Option<This> {
     let recording = front.recording.as_ref()?;
     let mut inner = held(&recording.inner);
     if inner.scheduled {
-        inner = recording.moved.wait_while(inner, |i| i.scheduled).unwrap_or_else(|e| e.into_inner());
+        inner.waiting_for_back = true;
+        inner = recording
+            .moved
+            .wait_while(inner, |i| i.scheduled)
+            .unwrap_or_else(|e| e.into_inner());
+        inner.waiting_for_back = false;
     }
     (inner.back != 0).then_some(inner.back as This)
+}
+
+/// Runs `f` with the host list and draw state of a title list for a
+/// synchronous host API call.
+pub(crate) fn with_external<R>(
+    this: This,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State) -> R,
+) -> Option<R> {
+    let list = for_external(this)?;
+    let mut out = None;
+    super::with_state(list, |host, state| {
+        out = Some(f(host, state));
+    });
+    out
 }
 
 /// An argument as a word.
@@ -486,7 +626,10 @@ plain! {
     COPY_RESOURCE_X copy_resource_x = super::copy_resource_x, (dst: This, src: This, flags: u32);
     COPY_MEMORY copy_memory = super::copy_memory, (dst: u64, src: u64, len: u64, flags: u32);
     RESOLVE resolve = super::resolve, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32);
+    BEGIN_QUERY begin_query = super::begin_query, (heap: This, kind: u32, index: u32);
+    END_QUERY end_query = super::end_query, (heap: This, kind: u32, index: u32);
     RESOLVE_QUERIES resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
+    SET_PREDICATION set_predication = super::set_predication, (buffer: This, offset: u64, operation: u32);
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
@@ -515,6 +658,7 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const DXR_OP: u64 = after(17);
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -593,8 +737,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    front(this).put_barrier_groups(count, groups);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -724,11 +868,258 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+#[inline]
+fn is_state_op(op: u64) -> bool {
+    op == Plain::GRAPHICS_TABLE as u64
+        || op == Plain::COMPUTE_TABLE as u64
+        || op == Plain::GRAPHICS_CONSTANT as u64
+        || op == Plain::COMPUTE_CONSTANT as u64
+        || op == Plain::GRAPHICS_VIEW as u64
+        || op == Plain::COMPUTE_VIEW as u64
+        || op == Plain::SET_PIPELINE as u64
+        || op == Plain::TOPOLOGY as u64
+        || op == Plain::STENCIL_REF as u64
+        || op == Plain::DEPTH_BOUNDS as u64
+        || op == Plain::DRAW as u64
+        || op == Plain::DRAW_INDEXED as u64
+        || op == Plain::DISPATCH as u64
+        || op == Plain::DISPATCH_X as u64
+        || op == Plain::DISPATCH_MESH as u64
+        || op == Plain::DISPATCH_MESH_X as u64
+        || op == Plain::EXECUTE_INDIRECT as u64
+        || matches!(
+            op,
+            GRAPHICS_CONSTANTS
+                | COMPUTE_CONSTANTS
+                | VIEWPORTS
+                | SCISSORS
+                | BLEND_FACTOR
+                | HEAPS
+                | INDEX_BUFFER
+                | VERTEX_BUFFERS
+                | TARGETS
+        )
+}
+
+/// Attempts to execute a hot state/draw/dispatch opcode directly against an
+/// already-held `(&HostList, &mut draw::State)` without re-locking `list.state`
+/// or taking per-call diagnostic timestamps. Returns `true` if handled.
+#[inline]
+fn run_state_op(op: u64, host: &crate::host::HostList, state: &mut crate::draw::State, w: &[u64]) -> bool {
+    let word = |idx: usize| w.get(idx).copied().unwrap_or(0);
+    let slice = |from: usize, count: usize| -> *const u8 {
+        if count == 0 || from >= w.len() {
+            std::ptr::null()
+        } else {
+            w[from..].as_ptr().cast()
+        }
+    };
+    match op {
+        n if n == Plain::GRAPHICS_TABLE as u64 => state.set_table(false, word(0) as u32, word(1)),
+        n if n == Plain::COMPUTE_TABLE as u64 => state.set_table(true, word(0) as u32, word(1)),
+        n if n == Plain::GRAPHICS_CONSTANT as u64 => {
+            state.set_constants(false, word(0) as u32, &[word(1) as u32], word(2) as u32)
+        }
+        n if n == Plain::COMPUTE_CONSTANT as u64 => {
+            state.set_constants(true, word(0) as u32, &[word(1) as u32], word(2) as u32)
+        }
+        n if n == Plain::GRAPHICS_VIEW as u64 => state.set_view(false, word(0) as u32, word(1)),
+        n if n == Plain::COMPUTE_VIEW as u64 => state.set_view(true, word(0) as u32, word(1)),
+        n if n == Plain::SET_PIPELINE as u64 => {
+            let p = word(0) as This;
+            crate::pipeline::bound(p);
+            state.set_pipeline(p);
+        }
+        n if n == Plain::TOPOLOGY as u64 => state.set_topology(host, word(0) as u32),
+        n if n == Plain::STENCIL_REF as u64 => state.set_stencil_ref(host, word(0) as u32),
+        n if n == Plain::DEPTH_BOUNDS as u64 => {
+            state.set_depth_bounds(host, Word::unword(word(0)), Word::unword(word(1)))
+        }
+        n if n == Plain::DRAW as u64 => {
+            super::count_draw();
+            state.draw(host, word(0) as u32, word(1) as u32, word(2) as u32, word(3) as u32);
+        }
+        n if n == Plain::DRAW_INDEXED as u64 => {
+            super::count_draw();
+            state.draw_indexed(
+                host,
+                word(0) as u32,
+                word(1) as u32,
+                word(2) as u32,
+                Word::unword(word(3)),
+                word(4) as u32,
+            );
+        }
+        n if n == Plain::DISPATCH as u64 => {
+            super::count_dispatch();
+            state.dispatch(host, word(0) as u32, word(1) as u32, word(2) as u32, 0);
+        }
+        n if n == Plain::DISPATCH_X as u64 => {
+            super::count_dispatch();
+            state.dispatch(host, word(0) as u32, word(1) as u32, word(2) as u32, word(3) as u32);
+        }
+        n if n == Plain::DISPATCH_MESH as u64 => {
+            super::count_draw();
+            let (x, y, z) = (word(0) as u32, word(1) as u32, word(2) as u32);
+            if y * z != 1 {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
+            }
+            state.dispatch_mesh(host, x);
+        }
+        n if n == Plain::DISPATCH_MESH_X as u64 => {
+            super::count_draw();
+            let (x, indirect) = (word(0) as u32, word(2));
+            if indirect != 0 {
+                state.dispatch_mesh_indirect(host, indirect);
+            } else {
+                state.dispatch_mesh(host, x);
+            }
+        }
+        n if n == Plain::EXECUTE_INDIRECT as u64 => {
+            super::execute_indirect_with(
+                host,
+                state,
+                word(0) as This,
+                word(1) as u32,
+                word(2) as This,
+                word(3),
+                word(4) as This,
+                word(5),
+            );
+        }
+        GRAPHICS_CONSTANTS | COMPUTE_CONSTANTS => {
+            let count = word(1) as usize;
+            let ptr = slice(2, count).cast::<u32>();
+            // SAFETY: stream holds `count` u32 values written by `put_with`.
+            let vals = if ptr.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(ptr, count) } };
+            state.set_constants(op == COMPUTE_CONSTANTS, word(0) as u32, vals, (word(0) >> 32) as u32);
+        }
+        VIEWPORTS => {
+            let n = word(0) as usize;
+            let ptr = slice(1, n).cast::<D3D12_VIEWPORT>();
+            // SAFETY: stream holds `n` viewports written by `put_with`.
+            let items = if ptr.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(ptr, n) } };
+            state.set_viewports(host, items);
+        }
+        SCISSORS => {
+            let n = word(0) as usize;
+            let ptr = slice(1, n).cast::<RECT>();
+            // SAFETY: stream holds `n` rects written by `put_with`.
+            let items = if ptr.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(ptr, n) } };
+            state.set_scissors(host, items);
+        }
+        BLEND_FACTOR => {
+            let n = word(0) as usize;
+            let ptr = slice(1, n).cast::<[f32; 4]>();
+            // SAFETY: stream holds `[f32; 4]` when `n != 0`.
+            state.set_blend_factor(host, unsafe { ptr.as_ref() });
+        }
+        HEAPS => {
+            let n = word(0) as usize;
+            let ptr = slice(1, n).cast::<This>();
+            // SAFETY: stream holds `n` heap handles written by `put_with`.
+            let items = if ptr.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(ptr, n) } };
+            state.set_heaps(items);
+        }
+        INDEX_BUFFER => {
+            let n = word(0) as usize;
+            let ptr = slice(1, n).cast::<IndexView>();
+            // SAFETY: stream holds an `IndexView` when `n != 0`.
+            state.set_index_buffer(unsafe { ptr.as_ref() });
+        }
+        VERTEX_BUFFERS => {
+            let start = word(0) as u32;
+            let count = (word(0) >> 32) as u32;
+            if word(1) != 0 {
+                let ptr = at_or::<VertexView>(w, 2);
+                // SAFETY: stream holds `count` `VertexView` entries.
+                let items = if count == 0 {
+                    &[]
+                } else {
+                    unsafe { std::slice::from_raw_parts(ptr, count as usize) }
+                };
+                state.set_vertex_buffers(start, items);
+            } else {
+                state.clear_vertex_buffers(start, count);
+            }
+        }
+        TARGETS => {
+            let n = (word(0) as usize).min(8);
+            let mut handles = [0u64; 8];
+            let place = |k: usize| w[3 + k * RECORD..].as_ptr() as u64;
+            for (k, h) in handles.iter_mut().enumerate().take(n) {
+                if word(1) >> k & 1 != 0 {
+                    *h = place(k);
+                }
+            }
+            let depth = if word(2) != 0 { place(n) } else { 0 };
+            state.set_targets(host, &handles[..n], depth);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Reconstructs `count` [`super::BarrierGroup`] headers pointing into the
+/// serialized stream slice `words`. Returns `None` if malformed.
+fn unpack_barrier_groups(count: usize, words: &[u64]) -> Option<Vec<super::BarrierGroup>> {
+    let mut out = Vec::with_capacity(count);
+    let mut pos = 0usize;
+    for _ in 0..count {
+        let hdr = *words.get(pos)?;
+        pos += 1;
+        let kind = hdr as u32;
+        let num = (hdr >> 32) as u32;
+        let item_bytes = super::barrier_group_item_bytes(kind)?;
+        let item_words = item_bytes.div_ceil(8);
+        let needed = (num as usize).checked_mul(item_words)?;
+        if pos.checked_add(needed)? > words.len() {
+            return None;
+        }
+        let barriers = if num == 0 {
+            std::ptr::null()
+        } else {
+            words[pos..].as_ptr().cast::<u8>()
+        };
+        pos += needed;
+        out.push(super::BarrierGroup {
+            kind,
+            count: num,
+            barriers,
+        });
+    }
+    Some(out)
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+fn translate(
+    list: This,
+    stream: &[u64],
+    dxr_ops: Vec<crate::dxr::DxrOp>,
+    left: impl Fn() -> bool,
+) -> (u64, bool) {
+    let _retire_batch = crate::host::RetireBatchGuard::enter();
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    let mut dxr_iter = dxr_ops.into_iter();
+    // Hold `list.state` across consecutive pure-state/draw/dispatch calls so
+    // the worker does not re-acquire the mutex and query QPC on every call.
+    let mut held_state: Option<(&crate::host::HostList, std::sync::MutexGuard<'_, crate::draw::State>)> = None;
+    #[cfg(feature = "diagnostics")]
+    let mut batch: Option<(u64, std::time::Instant)> = None;
+    let flush_held = |held: &mut Option<(&crate::host::HostList, std::sync::MutexGuard<'_, crate::draw::State>)>,
+                      #[cfg(feature = "diagnostics")] batch: &mut Option<(u64, std::time::Instant)>| {
+        if held.take().is_some() {
+            #[cfg(feature = "diagnostics")]
+            if let Some((n, started)) = batch.take()
+                && n > 0
+            {
+                crate::copystat::recorded_batch(n, started.elapsed());
+            }
+        }
+    };
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -737,6 +1128,21 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if calls % 64 == 0 {
             skip = left();
         }
+        #[cfg(feature = "diagnostics")]
+        let op_t0 = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let op_idx = (op as usize).min(63);
+        #[cfg(feature = "diagnostics")]
+        struct OpTimer(usize, std::time::Instant);
+        #[cfg(feature = "diagnostics")]
+        impl Drop for OpTimer {
+            fn drop(&mut self) {
+                OP_NS[self.0].fetch_add(self.1.elapsed().as_nanos() as u64, Relaxed);
+                OP_CNT[self.0].fetch_add(1, Relaxed);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        let _op_timer = OpTimer(op_idx, op_t0);
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
@@ -748,6 +1154,35 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip && op != CLOSE && op != RESET {
             continue;
         }
+        if is_state_op(op) {
+            if held_state.is_none()
+                && let Some(host) = super::host_list(list)
+            {
+                // SAFETY: `list` is one of our backing `List`s, exclusively owned by this worker.
+                let state = unsafe { &(*list.cast::<List>()).state }
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                #[cfg(feature = "diagnostics")]
+                {
+                    batch = Some((0, std::time::Instant::now()));
+                }
+                held_state = Some((host, state));
+            }
+            if let Some((host, state)) = held_state.as_mut()
+                && run_state_op(op, host, state, w)
+            {
+                #[cfg(feature = "diagnostics")]
+                if let Some((n, _)) = batch.as_mut() {
+                    *n += 1;
+                }
+                continue;
+            }
+        }
+        flush_held(
+            &mut held_state,
+            #[cfg(feature = "diagnostics")]
+            &mut batch,
+        );
         if run_plain(op, list, w) {
             continue;
         }
@@ -765,7 +1200,21 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => {
+                let opaque = w.get(1).copied().unwrap_or(1);
+                if n == 0 {
+                    continue;
+                }
+                if opaque != 0 {
+                    super::barrier_groups(list, n as u32, std::ptr::null());
+                    continue;
+                }
+                if let Some(rebuilt) = unpack_barrier_groups(n, &w[2..]) {
+                    super::barrier_groups(list, n as u32, rebuilt.as_ptr().cast());
+                } else {
+                    super::barrier_groups(list, n as u32, std::ptr::null());
+                }
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
@@ -825,9 +1274,21 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     at(w, 2 + 2 * step, boxed),
                 );
             }
+            DXR_OP => {
+                if let Some(dxr_op) = dxr_iter.next()
+                    && let Some(host) = super::host_list(list)
+                {
+                    host.push_dxr_op(dxr_op);
+                }
+            }
             _ => {}
         }
     }
+    flush_held(
+        &mut held_state,
+        #[cfg(feature = "diagnostics")]
+        &mut batch,
+    );
     (calls, closed)
 }
 
@@ -848,7 +1309,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 50] = [
+const MINE: [(usize, *const ()); 53] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -865,7 +1326,10 @@ const MINE: [(usize, *const ()); 50] = [
     (24, stencil_ref as *const ()),
     (25, set_pipeline as *const ()),
     (26, barrier as *const ()),
+    (28, begin_query as *const ()),
+    (29, end_query as *const ()),
     (30, resolve_queries as *const ()),
+    (31, set_predication as *const ()),
     (32, heaps as *const ()),
     (35, compute_table as *const ()),
     (36, graphics_table as *const ()),
@@ -909,7 +1373,7 @@ mod tests {
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99, 124];
+        const NOTHING: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 73, 99, 124];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");
@@ -954,5 +1418,111 @@ mod tests {
         slot[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    /// Serialized barrier groups preserve child Global/Buffer/Texture structs
+    /// even after the caller overwrites its stack arrays, and mark unknown
+    /// group kinds as opaque for conservative fallback.
+    #[test]
+    fn barrier_groups_round_trip_in_thin_stream() {
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+
+        let mut g_bar = super::GlobalBarrierDesc {
+            sync_before: 0x80,
+            sync_after: 0x80,
+            access_before: 0x10,
+            access_after: 0x80,
+        };
+        let mut b_bar = super::BufferBarrierDesc {
+            sync_before: 0x80,
+            sync_after: 0x800,
+            access_before: 0x10,
+            access_after: 0x200,
+            resource: 0x1234usize as This,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let groups = [
+            super::BarrierGroup {
+                kind: super::BARRIER_GROUP_GLOBAL,
+                count: 1,
+                barriers: (&raw const g_bar).cast(),
+            },
+            super::BarrierGroup {
+                kind: super::BARRIER_GROUP_BUFFER,
+                count: 1,
+                barriers: (&raw const b_bar).cast(),
+            },
+        ];
+        f.put_barrier_groups(groups.len() as u32, groups.as_ptr().cast());
+        // Mutate caller stack structs after recording to prove deep copy.
+        g_bar.sync_before = 0;
+        b_bar.offset = 999;
+        assert_eq!((g_bar.sync_before, b_bar.offset), (0, 999));
+
+        let s = std::mem::take(&mut f.words);
+        assert_eq!(s[0] & 0xffff, BARRIER_GROUPS);
+        let len = (s[0] >> 16) as usize;
+        let w = &s[1..1 + len];
+        assert_eq!((w[0], w[1]), (2, 0));
+        let unpacked = unpack_barrier_groups(w[0] as usize, &w[2..]).expect("valid groups");
+        assert_eq!(unpacked.len(), 2);
+        assert_eq!((unpacked[0].kind, unpacked[0].count), (super::BARRIER_GROUP_GLOBAL, 1));
+        assert_eq!((unpacked[1].kind, unpacked[1].count), (super::BARRIER_GROUP_BUFFER, 1));
+        // SAFETY: unpacked pointers point into `w` with valid aligned structs.
+        let got_g = unsafe { *unpacked[0].barriers.cast::<super::GlobalBarrierDesc>() };
+        let got_b = unsafe { *unpacked[1].barriers.cast::<super::BufferBarrierDesc>() };
+        assert_eq!(got_g.sync_before, 0x80);
+        assert_eq!(got_b.resource as usize, 0x1234);
+        assert_eq!(got_b.offset, 0);
+
+        // Unknown group kind marks opaque = 1 so translation falls back conservatively.
+        let bad = [super::BarrierGroup {
+            kind: 99,
+            count: 1,
+            barriers: (&raw const g_bar).cast(),
+        }];
+        f.put_barrier_groups(1, bad.as_ptr().cast());
+        let s2 = std::mem::take(&mut f.words);
+        assert_eq!(s2[0] & 0xffff, BARRIER_GROUPS);
+        assert_eq!((s2[1], s2[2]), (1, 1));
+    }
+
+    /// DXR operations are recorded directly into each list's local thin stream
+    /// (preserving FIFO order across `hand_over` and clearing cleanly on `leave`).
+    #[test]
+    fn dxr_ops_round_trip_per_list_without_global_mutex() {
+        let mut f = Front::default();
+        let rec = Arc::new(Recording::new(0));
+        f.recording = Some(rec.clone());
+        f.put_dxr_op(crate::dxr::DxrOp::CopyAs {
+            dest_va: 0x1000,
+            source_va: 0x2000,
+            mode: 0,
+        });
+        f.put_dxr_op(crate::dxr::DxrOp::ExtractStaticBlas {
+            dest_va: 0x3000,
+            size_bytes: 4096,
+        });
+        assert_eq!(f.words, vec![DXR_OP, DXR_OP]);
+        assert_eq!(f.dxr_ops.len(), 2);
+
+        // `leave()` clears pending ops cleanly without leaking or panicking.
+        f.leave();
+        assert!(f.words.is_empty());
+        assert!(f.dxr_ops.is_empty());
+        assert!(rec.abandoned.load(Acquire));
+
+        // Closed front drops incoming DXR ops cleanly.
+        f.recording = Some(Arc::new(Recording::new(0)));
+        f.closed = true;
+        f.put_dxr_op(crate::dxr::DxrOp::CopyAs {
+            dest_va: 0x4000,
+            source_va: 0x5000,
+            mode: 1,
+        });
+        assert!(f.words.is_empty());
+        assert!(f.dxr_ops.is_empty());
     }
 }

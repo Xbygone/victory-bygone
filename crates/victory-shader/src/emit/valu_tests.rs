@@ -181,6 +181,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        half_views: lowered.half_views,
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1918,6 +1919,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: Vec::new(),
+        half_views: lowered.half_views,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -2011,13 +2013,22 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
     const ONE: u16 = 242;
     const MINUS_ONE: u16 = 243;
     let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
-    let saturated = vop3_mod(0x110, 5, vgpr(1), vgpr(1), 0, 0, 0, 0, true);
+    let sat_a = vop3_mod(0x110, 5, a, a, 0, 0, 0, 0, true);
+    let sat_b = vop3_mod(0x110, 6, b, b, 0, 0, 0, 0, true);
+    let sat_c = vop3_mod(0x110, 7, c, c, 0, 0, 0, 0, true);
     let two = |x: [u32; 2], y: [u32; 2]| [x, y].concat();
-    let bodies: [(&str, Vec<u32>, bool); 14] = [
+    let bodies: [(&str, Vec<u32>, bool); 17] = [
         ("max", vop3(0x110, 0, a, b, 0).to_vec(), true),
         ("min", vop3(0x10F, 0, a, b, 0).to_vec(), true),
         ("max3", vop3(0x154, 0, a, b, c).to_vec(), true),
         ("min3", vop3(0x151, 0, a, b, c).to_vec(), true),
+        ("med3", vop3(0x157, 0, a, b, c).to_vec(), true),
+        ("med3 1 const", vop3(0x157, 0, a, b, ONE).to_vec(), true),
+        (
+            "med3 bounded",
+            [sat_a, sat_b, sat_c, vop3(0x157, 0, vgpr(5), vgpr(6), vgpr(7))].concat(),
+            true,
+        ),
         ("med3 0 1", vop3(0x157, 0, a, 128, ONE).to_vec(), true),
         ("med3 1 0", vop3(0x157, 0, ONE, a, 128).to_vec(), true),
         ("med3 1 -1", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(), true),
@@ -2025,7 +2036,7 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
         ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), false),
         ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec(), false),
         ("mul_legacy by a constant", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), false),
-        ("mul_legacy of a saturated", two(saturated, vop3(0x107, 0, vgpr(5), b, 0)), false),
+        ("mul_legacy of a saturated", two(sat_a, vop3(0x107, 0, vgpr(5), b, 0)), false),
         ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec(), false),
         ("max of a mul_legacy", two(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0)), false),
     ];
@@ -2128,6 +2139,7 @@ fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        half_views: lowered.half_views,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -2181,9 +2193,10 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
         })
         .collect();
     let shader = build_table_typed_cs(&body, used);
-    assert!(
-        shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES),
-        "table typed d16 shader should request SLOT_TABLE_STRIDES"
+    assert_eq!(
+        shader.half_views,
+        [(0, 0), (0, 8)],
+        "fixed table typed d16 shader should report half_views (#927)"
     );
     assert!(
         !shader.root_srvs.contains(&super::SLOT_STRIDES),
@@ -2234,9 +2247,16 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
                 strides.push(0u32);
             }
             let uav_base = base_slot as usize;
-            views.push(View::TypedUav { data: input, format, elem_bytes: 8 });
+            // Fixed-table half_views (#927): the host binds 16-bit float/signed
+            // buffer views as their unsigned twin (R16G16B16A16_UINT).
+            let shown = if !shader.half_views.is_empty() {
+                DXGI_FORMAT_R16G16B16A16_UINT
+            } else {
+                format
+            };
+            views.push(View::TypedUav { data: input, format: shown, elem_bytes: 8 });
             strides.push(stride_word);
-            views.push(View::TypedUav { data: &zeros, format, elem_bytes: 8 });
+            views.push(View::TypedUav { data: &zeros, format: shown, elem_bytes: 8 });
             strides.push(stride_word);
             views.push(View::RawUav(8));
             strides.push(1);
@@ -2247,15 +2267,16 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
                     ud[u.index as usize] = base_slot * 32;
                 }
             }
+            let mut roots = vec![(0, Root::Constants(ud))];
+            if shader.root_srvs.contains(&super::SLOT_TABLE_STRIDES) {
+                roots.push((1, Root::View { srv: true, data: strides }));
+            }
             let out = host
                 .dispatch(
                     &root,
                     &pso,
                     &Dispatch {
-                        roots: vec![
-                            (0, Root::Constants(ud)),
-                            (1, Root::View { srv: true, data: strides }),
-                        ],
+                        roots,
                         views: &views,
                         samplers: &[],
                         groups: [1, 1, 1],
@@ -2390,4 +2411,850 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
             assert_eq!(out[0], want, "{backend} {label}: buffer_load_format_x mismatch");
         }
     }
+}
+
+/// `v_mad_legacy_f32` as RDNA 2 runs it: fused (`v_fma_legacy_f32`), with
+/// flushed subnormal sources and the legacy zero-factor rule.
+#[test]
+fn legacy_mad_fuses_its_product_and_flushes_its_sources() {
+    let mad = build_valu_cs(&vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3)));
+    let cases = [
+        // (1 + 2^-23) * (1 - 2^-23) - 1 is -2^-46 exactly: kept by one
+        // rounding, lost when the product is rounded before the add.
+        [0x3f80_0001, 0x3f7f_fffe, 0xbf80_0000, 0],
+        // A subnormal source flushes to zero: subnormal * 1.0 + 0.0 == 0.0.
+        [0x0000_0001, 0x3f80_0000, 0x0000_0000, 0],
+        // A flushed subnormal factor triggers the legacy zero-factor rule with +inf.
+        [0x0000_0001, 0x7f80_0000, 0x3f80_0000, 0],
+        // A zero factor gives a +0 product even with an infinite factor.
+        [0, 0x7f80_0000, 0x3f80_0000, 0],
+    ];
+    let want = [0xa880_0000u32, 0x0000_0000, 0x3f80_0000, 0x3f80_0000];
+    if Host::new(false).is_err() && Host::new(true).is_err() {
+        eprintln!("no SM 6.6 host or WARP device; skipped");
+        return;
+    }
+    run_cases(&mad, &cases, |backend, i, _, got| {
+        if backend == "warp" && i == 0 {
+            // WARP rounds the product before the add; hardware's single
+            // rounding is the reference for the fused form.
+            eprintln!("{backend}: fused rounding differs on WARP; skipped");
+            return;
+        }
+        assert_eq!(got, want[i], "{backend}: case {i}");
+    });
+}
+
+/// A program that moves a typed buffer's 16-bit channels
+/// (`buffer_load_format_d16_xyzw` from the table's first view,
+/// `buffer_store_format_d16_xyzw` to its second) names both places for the
+/// host (`HostShader::half_views`) and moves every pattern as it is through
+/// unsigned views: half floats, the not-a-number ones among them, and
+/// plain 16-bit integers (the title keeps both in such buffers; the
+/// network that moves its faces reads indices this way). A program that
+/// moves no halves names nothing.
+#[test]
+fn halves_go_through_a_table_as_they_are_and_name_their_views() {
+    use super::host::Stride;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_UINT;
+    const LOAD_D16_XYZW: u8 = 0x83;
+    const STORE_D16_XYZW: u8 = 0x87;
+    const THREADS: u32 = 32;
+    let mut second = s_load_dwordx4(12, 4);
+    second[1] |= 0x20;
+    let mut words = vec![s_mov_b32(5, 0x80)];
+    words.extend_from_slice(&s_load_dwordx4(8, 4));
+    words.extend_from_slice(&second);
+    words.extend_from_slice(&mubuf_idxen(LOAD_D16_XYZW, 1, 0, 8));
+    words.extend_from_slice(&mubuf_idxen(STORE_D16_XYZW, 1, 0, 12));
+    words.push(S_ENDPGM);
+    let view = |kind: ResourceType, table_offset_dwords: u32| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: table_offset_dwords / 8,
+        stride: 4,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![view(ResourceType::Srv, 0), view(ResourceType::Uav, 8)],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [THREADS, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower");
+    assert_eq!(lowered.half_views, [(1, 0), (1, 8)]);
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: res.root_indexed_views,
+        half_views: lowered.half_views,
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut dxil = shader.dxil.clone();
+        v.validate(&mut dxil).expect("DXIL validation failed");
+    }
+    assert!(build_valu_cs(&[]).half_views.is_empty());
+
+    const SPECIAL: [u16; 16] = [
+        0x0000, 0x0001, 0x03ff, 0x0400, 0x3c00, 0x7bff, 0x7c00, 0x7c01, 0x7e00, 0x7fff, 0x8000,
+        0x8001, 0xbc00, 0xfc00, 0xfc01, 0xffff,
+    ];
+    let halves: Vec<u16> = (0..4 * THREADS as usize)
+        .map(|i| match i {
+            0..16 => SPECIAL[i],
+            _ => (i as u16).wrapping_mul(0x0203).wrapping_add(0x7b00),
+        })
+        .collect();
+    let data: Vec<u32> = halves
+        .chunks(2)
+        .map(|pair| u32::from(pair[0]) | u32::from(pair[1]) << 16)
+        .collect();
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            ud[u.index as usize] = match (u.root, u.slot) {
+                (RootType::Table, 1) => 0,
+                other => panic!("unexpected user data {other:?}"),
+            };
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[
+                        View::Buffer {
+                            data: &data,
+                            stride: Stride::Format(DXGI_FORMAT_R16G16B16A16_UINT, 8),
+                        },
+                        View::HalfUintUav(THREADS),
+                    ],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        assert_eq!(
+            out[0], data,
+            "{label}: the halves stored are the halves loaded"
+        );
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}
+
+/// The places a program that moves halves names are the descriptors it
+/// loads, not the start of the range their used-resource entry describes:
+/// with one entry for a range from dword 0, a load at byte 0x20 names
+/// dword 8 (a host view there in a 16-bit float format is the one shown
+/// as its unsigned twin). A descriptor picked at run time (the load's
+/// offset in an SGPR) names nothing and keeps the `SLOT_TABLE_STRIDES` path:
+/// which slot it reads, and in which format, is known only then.
+#[test]
+fn half_places_are_the_descriptors_the_program_loads() {
+    const LOAD_D16_XYZW: u8 = 0x83;
+    const STORE_D16_XYZW: u8 = 0x87;
+    let lowered = |words: &[u32]| {
+        let range = |kind: ResourceType, table_offset_dwords: u32| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: table_offset_dwords / 8,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![range(ResourceType::Srv, 0), range(ResourceType::Uav, 16)],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [32, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+    };
+    let at = |dst: u8, offset: u32| {
+        let mut w = s_load_dwordx4(dst, 4);
+        w[1] |= offset;
+        w
+    };
+    let picked = |dst: u8, soffset: u8| {
+        let mut w = s_load_dwordx4(dst, 4);
+        w[1] = u32::from(soffset) << 25;
+        w
+    };
+    let mut fixed = vec![s_mov_b32(5, 0x80)];
+    fixed.extend_from_slice(&at(8, 0x20));
+    fixed.extend_from_slice(&at(12, 0x40));
+    fixed.extend_from_slice(&mubuf_idxen(LOAD_D16_XYZW, 1, 0, 8));
+    fixed.extend_from_slice(&mubuf_idxen(STORE_D16_XYZW, 1, 0, 12));
+    fixed.push(S_ENDPGM);
+    let fixed_lowered = lowered(&fixed);
+    assert_eq!(fixed_lowered.half_views, [(1, 8), (1, 16)]);
+    // The load's offset in s20, from the first lane's thread index
+    // (`v_readfirstlane_b32 s20, v0`): picked at run time. The pick may land
+    // on the store's place too, so no place of that table is named: the d16
+    // accesses there take the `SLOT_TABLE_STRIDES` fallback path.
+    let mut runtime = vec![s_mov_b32(5, 0x80), vop1(0x02, 20, vgpr(0))];
+    runtime.extend_from_slice(&picked(8, 20));
+    runtime.extend_from_slice(&at(12, 0x40));
+    runtime.extend_from_slice(&mubuf_idxen(LOAD_D16_XYZW, 1, 0, 8));
+    runtime.extend_from_slice(&mubuf_idxen(STORE_D16_XYZW, 1, 0, 12));
+    runtime.push(S_ENDPGM);
+    let runtime_lowered = lowered(&runtime);
+    assert!(runtime_lowered.half_views.is_empty());
+    assert!(
+        runtime_lowered.root_srvs.contains(&super::SLOT_TABLE_STRIDES),
+        "runtime-picked table d16 must keep SLOT_TABLE_STRIDES fallback"
+    );
+}
+
+/// A format load of whole dwords (`buffer_load_format_x`, not d16) whose
+/// result the program only reads one half of as a half float
+/// (`v_cvt_f32_f16`) is moving 16-bit integers: the head program reads the
+/// face network's output so, from an `R16_UINT` view. It names its view for
+/// the host and loads the integer: 0x3c00 comes through as 1.0. Used as a
+/// whole float instead (`v_add_f32`), the load stays a float load and names
+/// nothing; so does a load of halves beside a load of the same view read as
+/// a whole float (a view of numbers the program also picks one half float
+/// out of, as hundreds of the title's pixel programs do).
+#[test]
+fn a_format_load_read_as_halves_loads_the_integer() {
+    use super::host::Stride;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UINT;
+    const LOAD_FORMAT_X: u8 = 0x00;
+    const V_CVT_F32_F16: u16 = 0x0B;
+    const V_ADD_F32: u8 = 0x03;
+    let lowered = |body: &[u32]| {
+        let view = |kind: ResourceType, table_offset_dwords: u32, stride: u32| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: table_offset_dwords / 8,
+            stride,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let mut second = s_load_dwordx4(12, 4);
+        second[1] |= 0x20;
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&second);
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(2, 12, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![view(ResourceType::Srv, 0, 4), view(ResourceType::Uav, 8, 0)],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let l = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: l.dxil,
+            user_data: l.user_data,
+            samplers: l.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: l.root_cbvs,
+            root_srvs: l.root_srvs,
+            root_uavs: l.root_uavs,
+            root_indexed_views: res.root_indexed_views,
+            half_views: l.half_views,
+        }
+    };
+    let load = mubuf_idxen(LOAD_FORMAT_X, 1, 0, 8);
+    let half = vop1(V_CVT_F32_F16, 2, vgpr(1));
+    let as_halves = lowered(&[&load[..], &[half]].concat());
+    assert_eq!(as_halves.half_views, [(1, 0)]);
+    let as_float = lowered(&[&load[..], &[vop2(V_ADD_F32, 2, vgpr(1), 1)]].concat());
+    assert!(as_float.half_views.is_empty());
+    let mut beside = load.to_vec();
+    beside.extend_from_slice(&mubuf_idxen(LOAD_FORMAT_X, 3, 0, 8));
+    beside.push(half);
+    beside.push(vop2(V_ADD_F32, 2, vgpr(3), 2));
+    assert!(lowered(&beside).half_views.is_empty());
+    const SAVE_EXEC: u32 = 0xBE90_037E;
+    const ONLY_LANE_0: u32 = 0x7DA4_0080;
+    const SKIP_3: u32 = 0xBF88_0003;
+    const RESTORE_EXEC: u32 = 0xBEFE_0310;
+    let zero = vop1(0x01, 2, 128);
+    let rewrite = vop1(0x01, 1, 128);
+    let branched = lowered(
+        &[
+            &[zero, SAVE_EXEC, ONLY_LANE_0, SKIP_3][..],
+            &load,
+            &[
+                half,
+                RESTORE_EXEC,
+                SAVE_EXEC,
+                ONLY_LANE_0,
+                rewrite,
+                RESTORE_EXEC,
+            ],
+        ]
+        .concat(),
+    );
+    assert_eq!(branched.half_views, [(1, 0)]);
+    const LOAD_FORMAT_D16_X: u8 = 0x80;
+    let d16 = mubuf_idxen(LOAD_FORMAT_D16_X, 1, 0, 8);
+    let d16_alone = lowered(&[&d16[..], &[half]].concat());
+    assert_eq!(d16_alone.half_views, [(1, 0)]);
+    let mut d16_beside = d16.to_vec();
+    d16_beside.extend_from_slice(&mubuf_idxen(LOAD_FORMAT_X, 3, 0, 8));
+    d16_beside.push(half);
+    d16_beside.push(vop2(V_ADD_F32, 2, vgpr(3), 2));
+    assert!(lowered(&d16_beside).half_views.is_empty());
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        for shader in [&as_halves, &branched, &d16_alone] {
+            let mut dxil = shader.dxil.clone();
+            v.validate(&mut dxil).expect("DXIL validation failed");
+        }
+    }
+    let data = [0x0000_3c00u32, 0];
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        for (name, shader) in [("straight", &as_halves), ("branched", &branched)] {
+            let (root, pso) = host
+                .compute_pipeline(shader)
+                .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Table, 1) => 0,
+                    other => panic!("unexpected user data {other:?}"),
+                };
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))],
+                        views: &[
+                            View::Buffer {
+                                data: &data,
+                                stride: Stride::Format(DXGI_FORMAT_R16_UINT, 2),
+                            },
+                            View::RawUav(1),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            assert_eq!(
+                out[0][0],
+                1.0f32.to_bits(),
+                "{label}, {name}: the half read as an integer's bits"
+            );
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}
+
+/// A compute program that reads its group id x runs spread across z
+/// (`USER_DISPATCH_SPREAD`): `(x + z * row, y, 0)` and groups past the
+/// asked count leave before writing. Tested unspread (`row == 0`), spread
+/// with surplus groups (`4 x 1 x 3` for 10 asked) and spread exactly
+/// (`5 x 1 x 2` for 10 asked). (After upstream VIctory pull request #2312.)
+#[test]
+fn a_spread_dispatch_runs_each_asked_group_once() {
+    let words: Vec<u32> = [
+        vec![s_mov_b32(5, 0x80)],
+        s_load_dwordx4(8, 4).to_vec(),
+        vec![
+            vop1(0x001, 1, sgpr(6)),  // v_mov_b32 v1, s6 (group id x)
+            0x3404_0282,              // v_lshlrev_b32 v2, 2, v1
+            vop1(0x001, 3, 129),      // v_mov_b32 v3, 1
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+            0x38 << 26 | 0x1C << 18 | 1 << 12, // buffer_store_dword v3, v2, s[8:11], 0 offen
+            0x80 << 24 | (8 >> 2) << 16 | 3 << 8 | 2,
+            S_ENDPGM,
+        ],
+    ]
+    .concat();
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: (6 << 1) | (1 << 7), threads: [1, 1, 1] }),
+        code,
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower");
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: res.root_indexed_views,
+        half_views: lowered.half_views,
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let spread = RootType::Other(super::USER_DISPATCH_SPREAD);
+    let row_at = shader.user_data.iter().find(|u| u.root == spread && u.dword == 0).expect("the row word").index;
+    let asked_at = shader.user_data.iter().find(|u| u.root == spread && u.dword == 1).expect("the asked word").index;
+    assert_eq!(asked_at, row_at + 1, "the two words are adjacent (one root-constant argument sets both)");
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = Vec::new();
+    for (backend, warp) in [("hardware", false), ("warp", true)] {
+        let host = match Host::new(warp) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 {backend} device ({e}); skipped");
+                continue;
+            }
+        };
+        ran.push(backend);
+        let (root, pso) = host.compute_pipeline(&shader).unwrap_or_else(|e| panic!("{backend}: {e}"));
+        for (row, asked, groups) in [(0u32, 10u32, [10u32, 1, 1]), (4, 10, [4, 1, 3]), (5, 10, [5, 1, 2])] {
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            ud[row_at as usize] = row;
+            ud[asked_at as usize] = if row == 0 { 0 } else { asked };
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))],
+                        views: &[View::RawUav(16)],
+                        samplers: &[],
+                        groups,
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{backend} row {row}: {e}"));
+            let want: Vec<u32> = (0..16).map(|i| u32::from(i < asked)).collect();
+            assert_eq!(out[0], want, "{backend}: row {row}, groups {groups:?}");
+        }
+    }
+    eprintln!("ran on {ran:?}");
+    assert!(!ran.is_empty(), "no device ran the test");
+}
+
+#[test]
+fn v_cvt_f32_u32_rounds_full_width_inputs_once() {
+    let shader = build_valu_cs(&[vop1(0x06, 0, vgpr(1))]);
+    let mut unsigned = vec![0u32, 1, 0xFFFF, 0x1_0000, 0xDE84_975E, 0xFFFF_FF7F, u32::MAX];
+    for exponent in 24..32 {
+        let base = 1u32 << exponent;
+        let ulp = base >> 23;
+        for midpoint in [base + ulp / 2, base + ulp + ulp / 2] {
+            unsigned.extend([midpoint - 1, midpoint, midpoint + 1]);
+        }
+    }
+    let inputs: Vec<[u32; 4]> = unsigned.iter().map(|&x| [x, 0, 0, 0]).collect();
+    run_cases(&shader, &inputs, |backend, _, inp, got| {
+        let want = (inp[0] as f32).to_bits();
+        assert_eq!(
+            got, want,
+            "{backend}: v_cvt_f32_u32({:#010x}) = {got:#010x}, want {want:#010x}",
+            inp[0]
+        );
+    });
+}
+
+#[test]
+fn rdna_valu_opt_uitofp_msad_u24_and_toggle() {
+    // 1) host_settings()[4] bit 6 and translation_fingerprint() reflect VICTORY_RDNA_VALU_OPT.
+    let prev_opt = lower::TEST_RDNA_VALU_OPT.replace(Some(true));
+    let hs_on = lower::host_settings();
+    let fp_on = super::translation_fingerprint();
+    assert_ne!(hs_on[4] & (1 << 6), 0, "VICTORY_RDNA_VALU_OPT default bit 6 must be 1");
+    lower::TEST_RDNA_VALU_OPT.set(Some(false));
+    let hs_off = lower::host_settings();
+    let fp_off = super::translation_fingerprint();
+    assert_eq!(hs_off[4] & (1 << 6), 0);
+    assert_ne!(hs_on, hs_off);
+    assert_ne!(fp_on, fp_off);
+    lower::TEST_RDNA_VALU_OPT.set(Some(true));
+
+    // 2) v_msad_u8 v0, v1, v2, v3 (VOP3 0x171): src1 (v2) is the mask byte (0 skips byte).
+    let msad_on = build_valu_cs(&vop3(0x171, 0, vgpr(1), vgpr(2), vgpr(3)));
+    lower::TEST_RDNA_VALU_OPT.set(Some(false));
+    let msad_off = build_valu_cs(&vop3(0x171, 0, vgpr(1), vgpr(2), vgpr(3)));
+    lower::TEST_RDNA_VALU_OPT.set(Some(true));
+    assert!(
+        msad_on.dxil.len() < msad_off.dxil.len(),
+        "native Msad must shrink v_msad_u8 DXIL ({} vs {})",
+        msad_on.dxil.len(),
+        msad_off.dxil.len()
+    );
+    let msad_cases: &[([u32; 4], u32)] = &[
+        // Asymmetric zero bytes: byte 0 of src1 is 0 (skipped), byte 1 of src0 is 0 (NOT skipped!).
+        ([0x1020_0055, 0x0500_3000, 100, 0], 100 + (0x30 - 0x00) + (0x10 - 0x05)),
+        // All src1 bytes 0 -> returns accum unchanged.
+        ([0xFFFF_FFFF, 0x0000_0000, 0x1234, 0], 0x1234),
+        // All non-zero bytes with wrapping 32-bit add.
+        ([0xFF01_8040, 0x01FF_4080, 0xFFFF_FF00, 0], 0xFFFF_FF00u32.wrapping_add(254 + 254 + 64 + 64)),
+    ];
+    let msad_in: Vec<[u32; 4]> = msad_cases.iter().map(|c| c.0).collect();
+    run_cases(&msad_on, &msad_in, |backend, i, inp, got| {
+        assert_eq!(
+            got, msad_cases[i].1,
+            "{backend}: v_msad_u8({:#010x}, {:#010x}, {:#010x}) = {got:#010x}, want {:#010x}",
+            inp[0], inp[1], inp[2], msad_cases[i].1
+        );
+    });
+
+    // 3) v_mul_u32_u24 (VOP3 0x10B) & v_mad_u32_u24 (VOP3 0x143) with And(0xFFFFFF).
+    let mul_u24 = build_valu_cs(&vop3(0x10B, 0, vgpr(1), vgpr(2), 0));
+    let mad_u24 = build_valu_cs(&vop3(0x143, 0, vgpr(1), vgpr(2), vgpr(3)));
+    let u24_cases = [
+        [0xFF00_0003, 0xAB00_0005, 7, 0],
+        [0xDEAD_BEEF, 0xCAFE_BABE, 0x1234_5678, 0],
+        [0xFF80_0000, 0xFF00_0002, 0xFFFF_FFFF, 0],
+    ];
+    run_cases(&mul_u24, &u24_cases, |backend, _, inp, got| {
+        let want = (inp[0] & 0x00FF_FFFF).wrapping_mul(inp[1] & 0x00FF_FFFF);
+        assert_eq!(got, want, "{backend}: v_mul_u32_u24({inp:08x?})");
+    });
+    run_cases(&mad_u24, &u24_cases, |backend, _, inp, got| {
+        let want = (inp[0] & 0x00FF_FFFF)
+            .wrapping_mul(inp[1] & 0x00FF_FFFF)
+            .wrapping_add(inp[2]);
+        assert_eq!(got, want, "{backend}: v_mad_u32_u24({inp:08x?})");
+    });
+
+    // 4) N13: 1-op UiToFp for v_cvt_f32_u32 on RDNA hardware (bit-exact across midpoints).
+    if rdna_card() {
+        let prev_rdna = lower::TEST_RDNA.replace(Some(super::rdna::ALL));
+        let cvt_on = build_valu_cs(&[vop1(0x06, 0, vgpr(1))]);
+        lower::TEST_RDNA_VALU_OPT.set(Some(false));
+        let cvt_off = build_valu_cs(&[vop1(0x06, 0, vgpr(1))]);
+        lower::TEST_RDNA_VALU_OPT.set(Some(true));
+        lower::TEST_RDNA.set(prev_rdna);
+        assert!(
+            cvt_on.dxil.len() < cvt_off.dxil.len(),
+            "RDNA 1-op UiToFp must shrink v_cvt_f32_u32 DXIL ({} vs {})",
+            cvt_on.dxil.len(),
+            cvt_off.dxil.len()
+        );
+        let mut unsigned = vec![0u32, 1, 0xFFFF, 0x1_0000, 0xDE84_975E, 0xFFFF_FF7F, u32::MAX];
+        for exponent in 24..32 {
+            let base = 1u32 << exponent;
+            let ulp = base >> 23;
+            for midpoint in [base + ulp / 2, base + ulp + ulp / 2] {
+                unsigned.extend([midpoint - 1, midpoint, midpoint + 1]);
+            }
+        }
+        let inputs: Vec<[u32; 4]> = unsigned.iter().map(|&x| [x, 0, 0, 0]).collect();
+        run_cases_on(&cvt_on, &inputs, &[("hardware", false)], |backend, _, inp, got| {
+            let want = (inp[0] as f32).to_bits();
+            assert_eq!(
+                got, want,
+                "{backend}: RDNA v_cvt_f32_u32({:#010x}) = {got:#010x}, want {want:#010x}",
+                inp[0]
+            );
+        });
+    }
+
+    lower::TEST_RDNA_VALU_OPT.set(prev_opt);
+}
+
+#[test]
+fn rdna_fp16_opt_norm_quotient_packed_cache_and_toggle() {
+    let prev_fp16 = lower::TEST_RDNA_FP16_OPT.replace(Some(true));
+
+    // 1) host_settings()[4] bit 7 and translation_fingerprint() reflect VICTORY_RDNA_FP16_OPT.
+    let hs_on = lower::host_settings();
+    let fp_on = super::translation_fingerprint();
+    assert_ne!(hs_on[4] & (1 << 7), 0, "VICTORY_RDNA_FP16_OPT default bit 7 must be 1");
+    lower::TEST_RDNA_FP16_OPT.set(Some(false));
+    let hs_off = lower::host_settings();
+    let fp_off = super::translation_fingerprint();
+    assert_eq!(hs_off[4] & (1 << 7), 0);
+    assert_ne!(hs_on, hs_off);
+    assert_ne!(fp_on, fp_off);
+    lower::TEST_RDNA_FP16_OPT.set(Some(true));
+
+    // 2) N6: consecutive v_pk_add_f16 + v_pk_mul_f16 reuse cached unpacked f32 halves
+    //    and drop redundant And(0xFFFF) on legacyF32ToF16.
+    // v_pk_add_f16 v5, v1, v2 (VOP3P op 0x0F); v_pk_mul_f16 v0, v5, v3 (VOP3P op 0x10)
+    // op_sel_hi = [1, 1, 1] (0x18 << 24 | 0x02 << 24 = bits [59:61] -> word1 bits [27:29])
+    // In our existing test: 0xcc0f4000, 0x1a0202f8 has op_sel_hi=[1,1], src0=248, src1=v1.
+    // Word0: 0xCC << 24 | (op << 16) | (1 << 14) | vdst  (bit 14 is op_sel_hi[2]=1)
+    // Word1: (3 << 27) | (src1 << 9) | src0
+    let pk_chain = [
+        0xCC0F_4005u32,
+        (3 << 27) | (u32::from(vgpr(2)) << 9) | u32::from(vgpr(1)), // v_pk_add_f16 v5, v1, v2
+        0xCC10_4000u32,
+        (3 << 27) | (u32::from(vgpr(3)) << 9) | u32::from(vgpr(5)), // v_pk_mul_f16 v0, v5, v3
+    ];
+    let pk_on = build_valu_cs(&pk_chain);
+    lower::TEST_RDNA_FP16_OPT.set(Some(false));
+    let pk_off = build_valu_cs(&pk_chain);
+    lower::TEST_RDNA_FP16_OPT.set(Some(true));
+    assert!(
+        pk_on.dxil.len() < pk_off.dxil.len(),
+        "N6 half caching + And(0xFFFF) removal must shrink v_pk_*_f16 chain ({} vs {})",
+        pk_on.dxil.len(),
+        pk_off.dxil.len()
+    );
+    // (1.0, 2.0) + (0.5, 1.5) = (1.5, 3.5); * (2.0, -1.0) = (3.0, -3.5) -> (0x4200, 0xC300)
+    let pk_cases = [[0x4000_3C00u32, 0x3E00_3800, 0xBC00_4000, 0]];
+    run_cases(&pk_on, &pk_cases, |backend, _, _, got| {
+        assert_eq!(got, 0xC300_4200, "{backend}: v_pk_add_f16 -> v_pk_mul_f16");
+    });
+
+    // 3) T4#7: buffer_load_ushort at aligned (0, 2) and straddling (1, 3) dynamic offsets.
+    // Store v1 at offset 0 and v2 at offset 4, then buffer_load_ushort v0, v3, s[8:11], 0 offen.
+    let mut ushort_body = Vec::new();
+    ushort_body.extend_from_slice(&buffer_store_dword(1, 8, 0));
+    ushort_body.extend_from_slice(&buffer_store_dword(2, 8, 4));
+    // MUBUF buffer_load_ushort (op 0x0A) with offen (bit 12 of word0): vdata=v0, vaddr=v3, srsrc=s[8:11], soffset=0.
+    ushort_body.extend_from_slice(&[
+        0x38 << 26 | 0x0A << 18 | (1 << 12),
+        0x80 << 24 | (2 << 16) | 3,
+    ]);
+    let ushort_shader = build_valu_cs(&ushort_body);
+    let u_cases = [
+        ([0x4433_2211u32, 0x8877_6655, 0, 0], 0x2211u32),
+        ([0x4433_2211u32, 0x8877_6655, 1, 0], 0x3322u32),
+        ([0x4433_2211u32, 0x8877_6655, 2, 0], 0x4433u32),
+        ([0x4433_2211u32, 0x8877_6655, 3, 0], 0x5544u32),
+    ];
+    // Need 2 dwords in RawUav for offset 4!
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else { continue };
+        let (root, pso) = host.compute_pipeline(&ushort_shader).expect("ushort pso");
+        for &(inp, want) in &u_cases {
+            let mut ud = vec![0u32; ushort_shader.user_data_dwords().max(1) as usize];
+            for u in &ushort_shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) => inp[u.dword as usize],
+                    (RootType::Table, 1) => 0,
+                    other => panic!("unexpected user data {other:?}"),
+                };
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))],
+                        views: &[View::RawUav(2)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .expect("ushort dispatch");
+            assert_eq!(out[0][0], want, "{label}: buffer_load_ushort offset {}", inp[2]);
+        }
+    }
+    drop(_one);
+
+    // 4) T4#7: RDNA 5-op norm_quotient (w=8) has 0/256 bit mismatches on real RDNA 4 hardware,
+    //    and 3-op norm_quotient (w=2) has 0/4 mismatches.
+    if rdna_card() {
+        let prev_rdna = lower::TEST_RDNA.replace(Some(super::rdna::ALL));
+        let norm8_on = tbuffer_load_of_v1(0, 1); // 8_UNORM
+        lower::TEST_RDNA_FP16_OPT.set(Some(false));
+        let norm8_off = tbuffer_load_of_v1(0, 1);
+        lower::TEST_RDNA_FP16_OPT.set(Some(true));
+        let norm2_on = tbuffer_load_of_v1(0, 44); // 10_10_10_2_UNORM (channel 0 is 2-bit!)
+        lower::TEST_RDNA.set(prev_rdna);
+        assert!(
+            norm8_on.dxil.len() < norm8_off.dxil.len(),
+            "RDNA 5-op norm_quotient must shrink 8_UNORM DXIL ({} vs {})",
+            norm8_on.dxil.len(),
+            norm8_off.dxil.len()
+        );
+        let cases8: Vec<[u32; 4]> = (0..256u32).map(|a| [a, 0, 0, 0]).collect();
+        run_cases_on(&norm8_on, &cases8, &[("hardware", false)], |backend, _, [a, ..], got| {
+            let want = (a as f32 / 255.0).to_bits();
+            assert_eq!(got, want, "{backend}: RDNA 5-op 8_UNORM({a}) = {got:#010x}, want {want:#010x}");
+        });
+        let cases2: Vec<[u32; 4]> = (0..4u32).map(|a| [a, 0, 0, 0]).collect();
+        run_cases_on(&norm2_on, &cases2, &[("hardware", false)], |backend, _, [a, ..], got| {
+            let want = (a as f32 / 3.0).to_bits();
+            assert_eq!(got, want, "{backend}: RDNA 3-op 2-bit UNORM({a}) = {got:#010x}, want {want:#010x}");
+        });
+    }
+
+    lower::TEST_RDNA_FP16_OPT.set(prev_fp16);
 }

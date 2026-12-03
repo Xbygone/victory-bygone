@@ -19,6 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -61,6 +62,55 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
     free: BTreeMap::new(),
     created: false,
 });
+
+/// Lock-free seqlock cache for the largest live APU heap slab (the title keeps
+/// one big slab for XMA inputs/outputs) so `heap_bytes`/`heap_unmap` avoid
+/// locking `HEAP` per 256-byte block.
+struct SlabCache {
+    seq: AtomicU64,
+    apu: AtomicU32,
+    size: AtomicUsize,
+    host: AtomicUsize,
+}
+
+impl SlabCache {
+    const EMPTY: SlabCache = SlabCache {
+        seq: AtomicU64::new(0),
+        apu: AtomicU32::new(0),
+        size: AtomicUsize::new(0),
+        host: AtomicUsize::new(0),
+    };
+
+    /// Called only while holding `HEAP`.
+    fn store(&self, apu: u32, size: usize, host: usize) {
+        let s = self.seq.load(Ordering::Relaxed);
+        self.seq.store(s + 1, Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
+        self.apu.store(apu, Ordering::Relaxed);
+        self.size.store(size, Ordering::Relaxed);
+        self.host.store(host, Ordering::Relaxed);
+        self.seq.store(s + 2, Ordering::Release);
+    }
+
+    #[inline]
+    fn lookup(&self, apu: u32, len: usize) -> Option<usize> {
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            return None;
+        }
+        let start = self.apu.load(Ordering::Relaxed);
+        let size = self.size.load(Ordering::Relaxed);
+        let host = self.host.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        if self.seq.load(Ordering::Relaxed) != s1 || size == 0 {
+            return None;
+        }
+        let offset = apu.checked_sub(start)? as usize;
+        (offset.checked_add(len)? <= size).then_some(host + offset)
+    }
+}
+
+static SLAB_CACHE: SlabCache = SlabCache::EMPTY;
 
 /// Device addresses start above 0, which means "none" to titles.
 const APU_BASE: u32 = 0x0001_0000;
@@ -114,6 +164,9 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     heap.blocks
         .insert(ptr as usize, Block { size, apu, layout });
     heap.by_apu.insert(apu, ptr as usize);
+    if size >= SLAB_CACHE.size.load(Ordering::Relaxed) {
+        SLAB_CACHE.store(apu, size, ptr as usize);
+    }
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
@@ -128,6 +181,13 @@ fn heap_free(ptr: *mut u8) {
         return;
     };
     heap.by_apu.remove(&block.apu);
+    if block.apu == SLAB_CACHE.apu.load(Ordering::Relaxed) {
+        if let Some((&host, largest)) = heap.blocks.iter().max_by_key(|(_, b)| b.size) {
+            SLAB_CACHE.store(largest.apu, largest.size, host);
+        } else {
+            SLAB_CACHE.store(0, 0, 0);
+        }
+    }
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
     // SAFETY: allocated by `heap_alloc` with this layout.
@@ -171,6 +231,9 @@ fn heap_map(ptr: usize) -> u32 {
 
 /// The host address of a device address, if a heap block holds it.
 fn heap_unmap(apu: u32) -> Option<*mut u8> {
+    if let Some(host) = SLAB_CACHE.lookup(apu, 1) {
+        return Some(host as *mut u8);
+    }
     let heap = lock(&HEAP);
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let block = &heap.blocks[&host];
@@ -181,6 +244,11 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all.
 fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
+    if let Some(host) = SLAB_CACHE.lookup(apu, len) {
+        // SAFETY: inside a live heap block, which the title and the audio
+        // hardware share like on the console.
+        return Some(unsafe { std::slice::from_raw_parts_mut(host as *mut u8, len) });
+    }
     let heap = lock(&HEAP);
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
@@ -241,7 +309,12 @@ pub struct ShapeContexts {
 /// the others (not seen yet) get a generous upper bound.
 const CONTEXT_BYTES: [usize; 6] = [32, 256, 256, 16, 64, 256];
 
-static CONTEXTS: Mutex<Option<[usize; 6]>> = Mutex::new(None);
+struct AllocatedContexts {
+    arrays: [usize; 6],
+    counts: [u32; 6],
+}
+
+static CONTEXTS: Mutex<Option<AllocatedContexts>> = Mutex::new(None);
 
 pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts) -> HRESULT {
     if contexts.is_null() {
@@ -270,18 +343,25 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
         std::ptr::addr_of_mut!((*contexts).arrays).write_unaligned(arrays);
         std::ptr::addr_of_mut!((*contexts).apu).write_unaligned(addresses);
     }
-    *allocated = Some(arrays.map(|p| p as usize));
+    *allocated = Some(AllocatedContexts {
+        arrays: arrays.map(|p| p as usize),
+        counts,
+    });
     let mut xma = XMA.write().unwrap_or_else(|e| e.into_inner());
     xma.array = arrays[4] as usize;
     xma.voices = (0..counts[4]).map(|_| Mutex::new(None)).collect();
+    for w in &xma.active {
+        w.store(0, Ordering::Relaxed);
+    }
     S_OK
 }
 
 pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
     match lock(&CONTEXTS).take() {
-        Some(arrays) => {
+        Some(allocated) => {
             *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
-            arrays.iter().for_each(|&p| heap_free(p as *mut u8));
+            lock(&OVERLAP_STORE).clear();
+            allocated.arrays.iter().for_each(|&p| heap_free(p as *mut u8));
             S_OK
         }
         None => E_FAIL,
@@ -302,13 +382,13 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 //    (27-28: 24, 32, 44.1, 48 kHz), stereo (29), output writable (31);
 // 2: read position in bits (0-25), error status (26-30), error (31);
 // 3: loop start in bits (0-25); 4: loop end in bits (0-25), current input
-//    (31); 5, 6: input addresses; 7: output address; 8: overlap buffer;
-//    9: read block (0-4).
+//    (31); 5, 6: input addresses; 7: output address; 8: overlap buffer
+//    (128-byte aligned; 256 bytes mono / 512 bytes stereo); 9: read block (0-4).
 // Titles read back only the write block, "writable" and the read block,
-// and take whatever lies between read and write.
-// shortcut: each enabled context decodes from a cold state and the overlap
-// buffer is ignored (titles copy it between consecutive contexts of one
-// voice); keep decoder state there if a title's seams turn out audible.
+// and take whatever lies between read and write. When a title supplies a
+// non-zero overlap buffer (word 8), we tag its first 16 bytes with a token
+// referencing the exact `xma::OverlapState` so copying that buffer between
+// consecutive contexts of one voice preserves overlap seamlessly.
 
 use victory_formats::xma;
 
@@ -323,9 +403,119 @@ const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
 
+const XMA_RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+
+const OVERLAP_MAGIC: [u8; 4] = *b"XMAO";
+const OVERLAP_TAG_BYTES: usize = 16;
+const OVERLAP_MAX_ENTRIES: usize = 512;
+
+struct OverlapStore {
+    next_token: u64,
+    order: VecDeque<u64>,
+    entries: BTreeMap<u64, xma::OverlapState>,
+}
+
+impl OverlapStore {
+    const fn new() -> Self {
+        OverlapStore {
+            next_token: 1,
+            order: VecDeque::new(),
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.order.clear();
+        self.entries.clear();
+    }
+
+    fn save(&mut self, token: Option<u64>, state: xma::OverlapState) -> u64 {
+        if let Some(id) = token
+            && let Some(slot) = self.entries.get_mut(&id)
+        {
+            *slot = state;
+            return id;
+        }
+        let id = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        if self.entries.len() >= OVERLAP_MAX_ENTRIES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(id);
+        self.entries.insert(id, state);
+        id
+    }
+
+    fn get(&self, token: u64) -> Option<xma::OverlapState> {
+        self.entries.get(&token).cloned()
+    }
+}
+
+static OVERLAP_STORE: Mutex<OverlapStore> = Mutex::new(OverlapStore::new());
+
+fn overlap_checksum(token: u64) -> u32 {
+    (token as u32) ^ ((token >> 32) as u32).rotate_left(13) ^ 0xA55A_5AA5
+}
+
+fn load_overlap(context: Context) -> Option<xma::OverlapState> {
+    let addr = context.get(8) & !0x7f;
+    if addr == 0 {
+        return None;
+    }
+    let tag = heap_bytes(addr, OVERLAP_TAG_BYTES)?;
+    if tag[0..4] != OVERLAP_MAGIC {
+        return None;
+    }
+    let token = u64::from_le_bytes(tag[4..12].try_into().ok()?);
+    let check = u32::from_le_bytes(tag[12..16].try_into().ok()?);
+    if token == 0 || check != overlap_checksum(token) {
+        return None;
+    }
+    let state = lock(&OVERLAP_STORE).get(token)?;
+    (state.channels == context.channels()).then_some(state)
+}
+
+fn save_overlap(context: Context, voice: &mut Voice, state: xma::OverlapState) {
+    let addr = context.get(8) & !0x7f;
+    if addr == 0 {
+        return;
+    }
+    let Some(tag) = heap_bytes(addr, OVERLAP_TAG_BYTES) else {
+        return;
+    };
+    let prev_token = voice.overlap_token;
+    let token = lock(&OVERLAP_STORE).save(prev_token, state);
+    if prev_token != Some(token) || voice.overlap_addr != addr {
+        tag[0..4].copy_from_slice(&OVERLAP_MAGIC);
+        tag[4..12].copy_from_slice(&token.to_le_bytes());
+        tag[12..16].copy_from_slice(&overlap_checksum(token).to_le_bytes());
+        voice.overlap_token = Some(token);
+        voice.overlap_addr = addr;
+    }
+}
+
+fn clear_overlap(context: Context, voice: &mut Voice) {
+    let addr = context.get(8) & !0x7f;
+    if addr != 0
+        && let Some(tag) = heap_bytes(addr, OVERLAP_TAG_BYTES)
+    {
+        tag.fill(0);
+    }
+    voice.overlap_token = None;
+    voice.overlap_addr = 0;
+}
+
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
+    /// Reusable per-frame scratch buffers to avoid heap allocation per frame.
+    frame_buf: Vec<u8>,
+    pcm_buf: Vec<i16>,
+    /// Active overlap store token and APU address written to word 8.
+    overlap_token: Option<u64>,
+    overlap_addr: u32,
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
@@ -357,13 +547,31 @@ struct Xma {
     /// so a command for one voice never waits for others to decode (the
     /// title sends them from its time-critical mixer thread).
     voices: Vec<Mutex<Option<Voice>>>,
+    /// Active voice bitset for voices `0..512` so `pump()` skips idle voices
+    /// with zero mutex locks.
+    active: [AtomicU64; 8],
 }
 
 impl Xma {
     const EMPTY: Xma = Xma {
         array: 0,
         voices: Vec::new(),
+        active: [const { AtomicU64::new(0) }; 8],
     };
+
+    #[inline]
+    fn set_active(&self, index: usize) {
+        if let Some(word) = self.active.get(index / 64) {
+            word.fetch_or(1u64 << (index % 64), Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn clear_active(&self, index: usize) {
+        if let Some(word) = self.active.get(index / 64) {
+            word.fetch_and(!(1u64 << (index % 64)), Ordering::Release);
+        }
+    }
 }
 
 /// Written only when the context arrays are allocated or released.
@@ -422,9 +630,19 @@ impl Xma {
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
+        let decoder = load_overlap(context).map(|saved| {
+            let rate = XMA_RATES[context.field(1, 27, 2) as usize];
+            let mut dec = xma::Decoder::new(context.channels(), rate);
+            dec.import_overlap(&saved);
+            dec
+        });
         *slot = Some(Voice {
-            decoder: None,
+            decoder,
             pcm: VecDeque::new(),
+            frame_buf: Vec::new(),
+            pcm_buf: Vec::new(),
+            overlap_token: None,
+            overlap_addr: 0,
             skip: context.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             trace: Trace {
@@ -439,6 +657,7 @@ impl Xma {
                 ended_ms: None,
             },
         });
+        self.set_active(index as usize);
         drop(slot);
         wake_decoder();
     }
@@ -447,9 +666,22 @@ impl Xma {
         let Some(context) = self.context(index) else {
             return;
         };
-        let Some(voice) = lock(&self.voices[index as usize]).take() else {
+        let voice = {
+            let mut slot = lock(&self.voices[index as usize]);
+            let voice = slot.take();
+            self.clear_active(index as usize);
+            voice
+        };
+        let Some(mut voice) = voice else {
             return;
         };
+        if !voice.ended
+            && context.get(8) & !0x7f != 0
+            && let Some(decoder) = &voice.decoder
+        {
+            let overlap = decoder.export_overlap();
+            save_overlap(context, &mut voice, overlap);
+        }
         let t = &voice.trace;
         tracing::debug!(
             index,
@@ -496,9 +728,27 @@ impl Xma {
     fn pump(&self) {
         let start = Instant::now();
         let mut active = 0;
-        for index in 0..self.voices.len() as u32 {
+        let bitset_limit = self.voices.len().min(self.active.len() * 64);
+        for (word_idx, word) in self.active.iter().enumerate() {
+            let mut bits = word.load(Ordering::Acquire);
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let index = word_idx * 64 + bit;
+                if index >= bitset_limit {
+                    break;
+                }
+                if let (Some(context), Some(voice)) =
+                    (self.context(index as u32), &mut *lock(&self.voices[index]))
+                {
+                    pump(context, voice);
+                    active += 1;
+                }
+            }
+        }
+        for index in bitset_limit..self.voices.len() {
             if let (Some(context), Some(voice)) =
-                (self.context(index), &mut *lock(&self.voices[index as usize]))
+                (self.context(index as u32), &mut *lock(&self.voices[index]))
             {
                 pump(context, voice);
                 active += 1;
@@ -536,11 +786,50 @@ fn pump(context: Context, voice: &mut Voice) {
         let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
             return;
         };
-        for pair in out.as_chunks_mut::<2>().0 {
-            let sample = voice.pcm.pop_front().unwrap_or(0);
-            voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
-            pair.copy_from_slice(&sample.to_le_bytes());
+        let avail = voice.pcm.len().min(SAMPLES_PER_BLOCK);
+        let (s1, s2) = voice.pcm.as_slices();
+        let n1 = avail.min(s1.len());
+        let n2 = avail - n1;
+        #[cfg(target_endian = "little")]
+        {
+            let b1 = n1 * 2;
+            let b2 = n2 * 2;
+            // SAFETY: `s1[..n1]` and `s2[..n2]` are valid `i16` slices; on little-endian
+            // targets their bytes match `i16::to_le_bytes()`, and `b1 + b2 <= BLOCK_BYTES`.
+            unsafe {
+                if b1 > 0 {
+                    std::ptr::copy_nonoverlapping(s1.as_ptr().cast::<u8>(), out.as_mut_ptr(), b1);
+                }
+                if b2 > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        s2.as_ptr().cast::<u8>(),
+                        out.as_mut_ptr().add(b1),
+                        b2,
+                    );
+                }
+            }
+            if b1 + b2 < BLOCK_BYTES {
+                out[b1 + b2..].fill(0);
+            }
         }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut chunks = out.as_chunks_mut::<2>().0.iter_mut();
+            for &sample in s1[..n1].iter().chain(&s2[..n2]) {
+                if let Some(pair) = chunks.next() {
+                    pair.copy_from_slice(&sample.to_le_bytes());
+                }
+            }
+            for pair in chunks {
+                *pair = [0, 0];
+            }
+        }
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            for &sample in s1[..n1].iter().chain(&s2[..n2]) {
+                voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
+            }
+        }
+        voice.pcm.drain(..avail);
         voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
         let write = (write + 1) % size;
         context.set_field(0, 27, 5, write);
@@ -577,10 +866,11 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         if valid & (1 << (1 - current)) == 0 {
             // Out of input: the overlap tail, then nothing.
             if let Some(decoder) = &mut voice.decoder {
-                let mut tail = Vec::new();
-                decoder.flush(&mut tail);
-                voice.pcm.extend(tail);
+                voice.pcm_buf.clear();
+                decoder.flush(&mut voice.pcm_buf);
+                voice.pcm.extend(voice.pcm_buf.iter().copied());
             }
+            clear_overlap(context, voice);
             voice.ended = true;
             voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
             context.set_field(2, 26, 5, INPUT_INVALID);
@@ -603,24 +893,28 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
     }
-    let Some(frame) = xma::read_frame(data, at) else {
+    let Some(frame) = xma::read_frame_into(data, at, &mut voice.frame_buf) else {
         // This input is used up.
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| {
-        const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-        xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
-    });
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    let rate = XMA_RATES[context.field(1, 27, 2) as usize];
+    let decoder = match &mut voice.decoder {
+        Some(d) => {
+            d.reconfigure(channels, rate);
+            d
+        }
+        slot @ None => slot.insert(xma::Decoder::new(channels, rate)),
+    };
+    voice.pcm_buf.clear();
     voice.trace.frames += 1;
-    if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
+    if let Err(e) = decoder.decode(&voice.frame_buf, frame.bits, &mut voice.pcm_buf) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
                 bits = frame.bits,
-                head = ?&frame.data[..frame.data.len().min(8)],
+                head = ?&voice.frame_buf[..voice.frame_buf.len().min(8)],
                 %e,
                 "XMA frame did not decode"
             );
@@ -635,7 +929,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let looping = loops > 0 && ends_loop;
     if looping {
         let keep = (context.field(1, 12, 2) as usize + 1) * xma::SUBFRAME_SAMPLES * channels;
-        pcm.truncate(keep);
+        voice.pcm_buf.truncate(keep);
         next = context.field(3, 0, 26) as usize;
         if loops != 255 {
             context.set_field(0, 12, 8, loops - 1);
@@ -643,9 +937,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     }
     // What is still to skip is this frame's (the stream's first, or a
     // loop's first when it is its last too).
-    let skip = (voice.skip * channels).min(pcm.len());
+    let skip = (voice.skip * channels).min(voice.pcm_buf.len());
     voice.skip -= skip / channels;
-    voice.pcm.extend(&pcm[skip..]);
+    voice.pcm.extend(&voice.pcm_buf[skip..]);
     if looping {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.
@@ -724,11 +1018,88 @@ fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
     true
 }
 
-// The audio coprocessor.
+// The audio coprocessor (`ACP_COMMAND_TYPE` from Xbox AcpHal).
 
 const LOAD_FLOWGRAPH: u32 = 1;
 const REGISTER_MESSAGES: u32 = 2;
 const UNREGISTER_MESSAGES: u32 = 3;
+const START_FLOWGRAPH: u32 = 4;
+const UPDATE_SRC_CONTEXT: u32 = 9;
+const UPDATE_EQCOMP_CONTEXT: u32 = 10;
+const UPDATE_FILTVOL_CONTEXT: u32 = 11;
+const UPDATE_DMA_CONTEXT: u32 = 12;
+const UPDATE_PCM_CONTEXT: u32 = 13;
+const UPDATE_XMA_CONTEXT: u32 = 14;
+
+fn shape_command_name(command: u32) -> &'static str {
+    match command {
+        LOAD_FLOWGRAPH => "LOAD_SHAPE_FLOWGRAPH",
+        REGISTER_MESSAGES => "REGISTER_MESSAGE",
+        UNREGISTER_MESSAGES => "UNREGISTER_MESSAGE",
+        START_FLOWGRAPH => "START_FLOWGRAPH",
+        ENABLE_XMA => "ENABLE_XMA_CONTEXT",
+        ENABLE_XMAS => "ENABLE_XMA_CONTEXTS",
+        DISABLE_XMA => "DISABLE_XMA_CONTEXT",
+        DISABLE_XMAS => "DISABLE_XMA_CONTEXTS",
+        UPDATE_SRC_CONTEXT => "UPDATE_SRC_CONTEXT",
+        UPDATE_EQCOMP_CONTEXT => "UPDATE_EQCOMP_CONTEXT",
+        UPDATE_FILTVOL_CONTEXT => "UPDATE_FILTVOL_CONTEXT",
+        UPDATE_DMA_CONTEXT => "UPDATE_DMA_CONTEXT",
+        UPDATE_PCM_CONTEXT => "UPDATE_PCM_CONTEXT",
+        UPDATE_XMA_CONTEXT => "UPDATE_XMA_CONTEXT",
+        15 => "INCREMENT_DMA_WRITE_POINTER",
+        16 => "INCREMENT_DMA_READ_POINTER",
+        17 => "INCREMENT_PCM_WRITE_POINTER",
+        ADVANCE_XMA_READ => "INCREMENT_XMA_WRITE_BUFFER_OFFSET_READ",
+        19 => "UPDATE_XMA_READ_BUFFER",
+        20 => "UPDATE_ALL_CONTEXTS",
+        21 => "UPDATE_SRC_CONTEXTS",
+        22 => "UPDATE_EQCOMP_CONTEXTS",
+        23 => "UPDATE_FILTVOL_CONTEXTS",
+        24 => "UPDATE_DMA_READ_CONTEXTS",
+        25 => "UPDATE_DMA_WRITE_CONTEXTS",
+        26 => "UPDATE_PCM_CONTEXTS",
+        27 => "UPDATE_XMA_CONTEXTS",
+        _ => "UNKNOWN",
+    }
+}
+
+/// Copies a single SHAPE context payload (`{ contextIndex, updateMask, contextData }`)
+/// from APU heap memory into the allocated SHAPE context array slot.
+fn update_shape_context(unit: usize, index: u32, src_apu: u32) {
+    if src_apu == 0 || unit >= CONTEXT_BYTES.len() {
+        return;
+    }
+    let size = CONTEXT_BYTES[unit];
+    let dst_base = {
+        let guard = lock(&CONTEXTS);
+        let Some(allocated) = guard.as_ref() else {
+            return;
+        };
+        if index >= allocated.counts[unit] || allocated.arrays[unit] == 0 {
+            return;
+        }
+        allocated.arrays[unit] + index as usize * size
+    };
+    let Some(src) = heap_bytes(src_apu, size) else {
+        return;
+    };
+    if unit == 4 {
+        let xma = xma();
+        if let Some(ctx) = xma.context(index) {
+            let _slot = lock(&xma.voices[index as usize]);
+            for (w, bytes) in src.as_chunks::<4>().0.iter().enumerate() {
+                ctx.set(w, u32::from_le_bytes(*bytes));
+            }
+            drop(_slot);
+            wake_decoder();
+        }
+    } else {
+        // SAFETY: `dst_base` is inside the live allocated SHAPE context array for `unit`
+        // with `index < counts[unit]`, and `src.len() == size`.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst_base as *mut u8, size) };
+    }
+}
 
 const FLOWGRAPH_COMPLETED: u32 = 0x02;
 const COMMAND_COMPLETED: u32 = 0x10;
@@ -755,6 +1126,10 @@ struct State {
     capacity: usize,
     /// Messages lost to a full queue since the last one queued.
     dropped: u32,
+    /// Active flowgraph APU address & flags set by `LOAD_FLOWGRAPH`.
+    flowgraph_addr: u32,
+    flowgraph_flags: u32,
+    flowgraph_running: bool,
     since: Instant,
 }
 
@@ -838,12 +1213,13 @@ extern "system" fn disconnect(this: *mut Acp) -> HRESULT {
     }
     state.post(DISCONNECTED, &[]);
     state.connected = false;
+    state.flowgraph_running = false;
     S_OK
 }
 
-/// Done at once: message registrations take effect, a flowgraph completes
-/// unprocessed, a command with an id is acknowledged, and its notification
-/// word is set.
+/// Done at once: message registrations, flowgraph load/start, XMA commands,
+/// and single-context updates take effect; commands with an id are
+/// acknowledged, and notification words are set.
 extern "system" fn submit(
     this: *mut Acp,
     command: u32,
@@ -852,30 +1228,76 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
-    static SEEN: Mutex<u64> = Mutex::new(0);
-    if command < 64 && *lock(&SEEN) & 1 << command == 0 {
-        *lock(&SEEN) |= 1 << command;
-        tracing::info!(command, "first coprocessor command of this kind");
-    }
-    let mut state = state(this);
     let word = |at: usize| -> Option<u32> {
         // SAFETY: the command's data starts with these u32 fields.
         (!data.is_null()).then(|| unsafe { data.cast::<u32>().add(at).read_unaligned() })
     };
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    if command < 64 {
+        let bit = 1u64 << command;
+        if SEEN.load(Ordering::Relaxed) & bit == 0
+            && SEEN.fetch_or(bit, Ordering::Relaxed) & bit == 0
+        {
+            tracing::info!(
+                command,
+                name = shape_command_name(command),
+                w0 = ?word(0),
+                "first coprocessor command of this kind"
+            );
+        }
+    }
     match command {
-        REGISTER_MESSAGES => state.mask |= word(0).unwrap_or(0),
-        UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
+        REGISTER_MESSAGES => state(this).mask |= word(0).unwrap_or(0),
+        UNREGISTER_MESSAGES => state(this).mask &= !word(0).unwrap_or(0),
         LOAD_FLOWGRAPH => {
+            let flags = word(0).unwrap_or(0);
             let flowgraph = word(1).unwrap_or(0);
-            state.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
+            let mut st = state(this);
+            st.flowgraph_flags = flags;
+            st.flowgraph_addr = flowgraph;
+            st.flowgraph_running = true;
+            st.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
+        }
+        START_FLOWGRAPH => {
+            let mut st = state(this);
+            st.flowgraph_running = true;
+            let flowgraph = if st.flowgraph_addr != 0 {
+                st.flowgraph_addr
+            } else {
+                word(0).unwrap_or(0)
+            };
+            st.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
+            drop(st);
+            let xma = xma();
+            if xma.active.iter().any(|w| w.load(Ordering::Relaxed) != 0) {
+                wake_decoder();
+            }
         }
         _ if xma_command(command, word) => {}
-        // shortcut: context updates and the other SHAPE units' commands are
-        // acknowledged but not carried out; add them when a title sends
-        // them (each kind is logged once above).
+        UPDATE_SRC_CONTEXT => {
+            update_shape_context(0, word(0).unwrap_or(u32::MAX), word(2).unwrap_or(0));
+        }
+        UPDATE_EQCOMP_CONTEXT => {
+            update_shape_context(1, word(0).unwrap_or(u32::MAX), word(2).unwrap_or(0));
+        }
+        UPDATE_FILTVOL_CONTEXT => {
+            update_shape_context(2, word(0).unwrap_or(u32::MAX), word(2).unwrap_or(0));
+        }
+        UPDATE_DMA_CONTEXT => {
+            update_shape_context(3, word(0).unwrap_or(u32::MAX), word(2).unwrap_or(0));
+        }
+        UPDATE_PCM_CONTEXT => {
+            update_shape_context(5, word(0).unwrap_or(u32::MAX), word(2).unwrap_or(0));
+        }
+        UPDATE_XMA_CONTEXT => {
+            update_shape_context(4, word(0).unwrap_or(u32::MAX), word(2).unwrap_or(0));
+        }
+        // shortcut: pointer increments and batch context updates (15..=17, 19..=27)
+        // are logged once above and acknowledged without DSP graph execution.
         _ => {}
     }
     if id != 0 {
+        let mut state = state(this);
         let mut done = [0u8; 16];
         done[..4].copy_from_slice(&command.to_le_bytes());
         done[4..12].copy_from_slice(&id.to_le_bytes());
@@ -923,6 +1345,9 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
             messages: VecDeque::new(),
             capacity: 0,
             dropped: 0,
+            flowgraph_addr: 0,
+            flowgraph_flags: 0,
+            flowgraph_running: false,
             since: Instant::now(),
         }),
     });
@@ -1308,6 +1733,10 @@ mod tests {
         let mut voice = Voice {
             decoder: None,
             pcm: VecDeque::new(),
+            frame_buf: Vec::new(),
+            pcm_buf: Vec::new(),
+            overlap_token: None,
+            overlap_addr: 0,
             skip: 0,
             ended: false,
             trace: Trace {
@@ -1425,6 +1854,371 @@ mod tests {
         assert_eq!((m.disconnect)(acp), S_OK);
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn xma_overlap_buffer_persists_state_across_contexts_and_resets_when_zeroed() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut request = ShapeContexts {
+            counts: [0, 0, 0, 0, 4, 0],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+        let stream = silent_stream();
+        // SAFETY: two packets were allocated.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+
+        let (mut ov_a, mut ov_a_apu) = (std::ptr::null_mut(), 0);
+        let (mut ov_b, mut ov_b_apu) = (std::ptr::null_mut(), 0);
+        // Hardware-sized mono overlap buffers: 256 bytes, 128-byte aligned.
+        assert_eq!(ApuAlloc(&mut ov_a, &mut ov_a_apu, 256, 128, 1), S_OK);
+        assert_eq!(ApuAlloc(&mut ov_b, &mut ov_b_apu, 256, 128, 1), S_OK);
+
+        // Set up context 0 with a seeded overlap state, save it through disable,
+        // copy the 256-byte overlap buffer to ov_b, and enable context 1.
+        let ctx_a = Context(request.arrays[4].cast::<u32>());
+        ctx_a.set(0, 2 | 1 << 20 | 4 << 22);
+        ctx_a.set(1, 1 << 31 | 3 << 27);
+        ctx_a.set(2, 32);
+        ctx_a.set(5, input_apu);
+        ctx_a.set(8, ov_a_apu);
+
+        let mut seeded = xma::OverlapState {
+            channels: 1,
+            prev_block_len: [256, 512],
+            samples: [[0.0; xma::OVERLAP_SAMPLES]; 2],
+        };
+        for i in 0..xma::OVERLAP_SAMPLES {
+            seeded.samples[0][i] = (i as f32 * 0.04).sin() * 0.5;
+        }
+        {
+            let xma_ref = xma();
+            let mut dec = xma::Decoder::new(1, 48_000);
+            dec.import_overlap(&seeded);
+            *lock(&xma_ref.voices[0]) = Some(Voice {
+                decoder: Some(dec),
+                pcm: VecDeque::new(),
+                frame_buf: Vec::new(),
+                pcm_buf: Vec::new(),
+                overlap_token: None,
+                overlap_addr: 0,
+                skip: 0,
+                ended: false,
+                trace: Trace {
+                    since: Instant::now(),
+                    produced: 0,
+                    taken: 0,
+                    takes: 0,
+                    partial_takes: 0,
+                    frames: 0,
+                    bad_frames: 0,
+                    peak: 0,
+                    ended_ms: None,
+                },
+            });
+            xma_ref.disable(0);
+        }
+
+        // Title copies context A's 256-byte overlap buffer into context B's overlap buffer.
+        // SAFETY: both buffers are 256 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(ov_a.cast::<u8>(), ov_b.cast::<u8>(), 256) };
+
+        let ctx_b = Context(request.arrays[4].cast::<u32>().wrapping_add(16));
+        ctx_b.set(0, 2 | 1 << 20 | 4 << 22);
+        ctx_b.set(1, 1 << 31 | 3 << 27);
+        ctx_b.set(2, 32);
+        ctx_b.set(5, input_apu);
+        ctx_b.set(8, ov_b_apu);
+
+        // Verify context B restores the exact overlap state.
+        let restored = load_overlap(ctx_b).expect("copied overlap buffer must restore state");
+        assert_eq!(restored, seeded);
+
+        // Decoding one silent frame with context B must emit the restored overlap tail
+        // identically to a continuous decoder.
+        let mut expected_dec = xma::Decoder::new(1, 48_000);
+        expected_dec.import_overlap(&seeded);
+        let first_frame = xma::read_frame(&stream, 32).unwrap();
+        let mut expected_pcm = Vec::new();
+        expected_dec
+            .decode(&first_frame.data, first_frame.bits, &mut expected_pcm)
+            .unwrap();
+
+        let mut voice_b = Voice {
+            decoder: Some({
+                let mut d = xma::Decoder::new(1, 48_000);
+                d.import_overlap(&restored);
+                d
+            }),
+            pcm: VecDeque::new(),
+            frame_buf: Vec::new(),
+            pcm_buf: Vec::new(),
+            overlap_token: None,
+            overlap_addr: 0,
+            skip: 0,
+            ended: false,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                taken: 0,
+                takes: 0,
+                partial_takes: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        assert!(decode(ctx_b, &mut voice_b));
+        let got_pcm: Vec<i16> = voice_b.pcm.iter().copied().collect();
+        assert_eq!(got_pcm, expected_pcm);
+        assert!(got_pcm.iter().any(|&s| s != 0));
+
+        // Zeroing the overlap buffer signals a fresh voice (no stale overlap).
+        // SAFETY: 256 bytes allocated.
+        unsafe { ov_b.cast::<u8>().write_bytes(0, 256) };
+        assert!(load_overlap(ctx_b).is_none());
+
+        ApuFree(ov_a);
+        ApuFree(ov_b);
+        ApuFree(input);
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn shape_commands_2_through_7_and_context_updates_acknowledge_cleanly() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut request = ShapeContexts {
+            counts: [4, 2, 2, 4, 4, 2],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+
+        let (mut notif_ptr, mut notif_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut notif_ptr, &mut notif_apu, 0x40, 16, 1), S_OK);
+        let (mut src_staging, mut src_staging_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(
+            ApuAlloc(&mut src_staging, &mut src_staging_apu, 32, 16, 1),
+            S_OK
+        );
+        // SAFETY: 32 bytes allocated for SRC context staging.
+        unsafe {
+            let bytes = std::slice::from_raw_parts_mut(src_staging.cast::<u8>(), 32);
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = (0xA0 + i) as u8;
+            }
+        }
+
+        let mut acp = std::ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut acp), S_OK);
+        // SAFETY: just created.
+        let m = unsafe { (*acp).vtable };
+        assert_eq!((m.connect)(acp, 64, 64), S_OK);
+
+        let notif_word = |slot: usize| -> u32 {
+            // SAFETY: 0x40 bytes allocated at `notif_ptr` (16 u32s).
+            unsafe { notif_ptr.cast::<u32>().add(slot).read_volatile() }
+        };
+        let pop = || -> Option<Message> {
+            let mut msg = Message {
+                kind: 0,
+                dropped: 0,
+                usec: 0,
+                data: [0; 16],
+            };
+            (m.pop_message)(acp, &mut msg).then_some(msg)
+        };
+
+        // Command 2: REGISTER_MESSAGES (enable FLOWGRAPH_COMPLETED + COMMAND_COMPLETED).
+        let mask = FLOWGRAPH_COMPLETED | COMMAND_COMPLETED;
+        assert_eq!(
+            (m.submit)(
+                acp,
+                REGISTER_MESSAGES,
+                102,
+                u32::MAX,
+                (&raw const mask).cast(),
+                notif_apu,
+            ),
+            S_OK
+        );
+        assert_eq!(notif_word(0), 1);
+        let msg = pop().expect("REGISTER_MESSAGES must post COMMAND_COMPLETED");
+        let (kind, cmd, id) = (
+            msg.kind,
+            u32::from_le_bytes(msg.data[0..4].try_into().unwrap()),
+            u64::from_le_bytes(msg.data[4..12].try_into().unwrap()),
+        );
+        assert_eq!((kind, cmd, id), (COMMAND_COMPLETED, REGISTER_MESSAGES, 102));
+
+        // Command 1 (LOAD_FLOWGRAPH) + Command 4 (START_FLOWGRAPH).
+        let fg_payload = [0x1u32, 0x0012_3400];
+        assert_eq!(
+            (m.submit)(
+                acp,
+                LOAD_FLOWGRAPH,
+                101,
+                u32::MAX,
+                fg_payload.as_ptr().cast(),
+                notif_apu + 4,
+            ),
+            S_OK
+        );
+        assert_eq!(notif_word(1), 1);
+        let fg_done = pop().expect("LOAD_FLOWGRAPH posts FLOWGRAPH_COMPLETED");
+        assert_eq!({ fg_done.kind }, FLOWGRAPH_COMPLETED);
+        assert_eq!(
+            u32::from_le_bytes(fg_done.data[0..4].try_into().unwrap()),
+            0x0012_3400
+        );
+        let ack = pop().expect("LOAD_FLOWGRAPH posts COMMAND_COMPLETED");
+        assert_eq!({ ack.kind }, COMMAND_COMPLETED);
+
+        assert_eq!(
+            (m.submit)(
+                acp,
+                START_FLOWGRAPH,
+                104,
+                u32::MAX,
+                std::ptr::null(),
+                notif_apu + 8,
+            ),
+            S_OK
+        );
+        assert_eq!(notif_word(2), 1);
+        let start_fg = pop().expect("START_FLOWGRAPH posts FLOWGRAPH_COMPLETED");
+        assert_eq!({ start_fg.kind }, FLOWGRAPH_COMPLETED);
+        assert_eq!(
+            u32::from_le_bytes(start_fg.data[0..4].try_into().unwrap()),
+            0x0012_3400
+        );
+        let ack4 = pop().expect("START_FLOWGRAPH posts COMMAND_COMPLETED");
+        assert_eq!(
+            u32::from_le_bytes(ack4.data[0..4].try_into().unwrap()),
+            START_FLOWGRAPH
+        );
+
+        // Command 5 (ENABLE_XMA), 6 (ENABLE_XMAS), 7 (DISABLE_XMA), 8 (DISABLE_XMAS).
+        let enable_one = [0u32];
+        assert_eq!(
+            (m.submit)(
+                acp,
+                ENABLE_XMA,
+                105,
+                u32::MAX,
+                enable_one.as_ptr().cast(),
+                notif_apu + 12,
+            ),
+            S_OK
+        );
+        assert_eq!(notif_word(3), 1);
+        assert!(lock(&xma().voices[0]).is_some());
+        let ack5 = pop().expect("ENABLE_XMA posts COMMAND_COMPLETED");
+        assert_eq!(
+            u32::from_le_bytes(ack5.data[0..4].try_into().unwrap()),
+            ENABLE_XMA
+        );
+
+        let enable_mask = [0b110u32]; // voices 1 and 2
+        assert_eq!(
+            (m.submit)(
+                acp,
+                ENABLE_XMAS,
+                106,
+                u32::MAX,
+                enable_mask.as_ptr().cast(),
+                notif_apu + 16,
+            ),
+            S_OK
+        );
+        assert_eq!(notif_word(4), 1);
+        assert!(lock(&xma().voices[1]).is_some() && lock(&xma().voices[2]).is_some());
+        let ack6 = pop().expect("ENABLE_XMAS posts COMMAND_COMPLETED");
+        assert_eq!(
+            u32::from_le_bytes(ack6.data[0..4].try_into().unwrap()),
+            ENABLE_XMAS
+        );
+
+        let disable_one = [0u32];
+        assert_eq!(
+            (m.submit)(
+                acp,
+                DISABLE_XMA,
+                107,
+                u32::MAX,
+                disable_one.as_ptr().cast(),
+                notif_apu + 20,
+            ),
+            S_OK
+        );
+        assert_eq!(notif_word(5), 1);
+        assert!(lock(&xma().voices[0]).is_none());
+        let ack7 = pop().expect("DISABLE_XMA posts COMMAND_COMPLETED");
+        assert_eq!(
+            u32::from_le_bytes(ack7.data[0..4].try_into().unwrap()),
+            DISABLE_XMA
+        );
+
+        assert_eq!(
+            (m.submit)(
+                acp,
+                DISABLE_XMAS,
+                108,
+                u32::MAX,
+                enable_mask.as_ptr().cast(),
+                0,
+            ),
+            S_OK
+        );
+        assert!(lock(&xma().voices[1]).is_none() && lock(&xma().voices[2]).is_none());
+        assert!(pop().is_some());
+
+        // Command 9 (UPDATE_SRC_CONTEXT): copies SRC context 2 from staging APU buffer.
+        let src_update = [2u32, 0x0f, src_staging_apu];
+        assert_eq!(
+            (m.submit)(
+                acp,
+                UPDATE_SRC_CONTEXT,
+                109,
+                u32::MAX,
+                src_update.as_ptr().cast(),
+                0,
+            ),
+            S_OK
+        );
+        assert!(pop().is_some());
+        // SAFETY: SRC context 2 is at offset 2 * 32 in `request.arrays[0]`.
+        let copied = unsafe {
+            std::slice::from_raw_parts(request.arrays[0].cast::<u8>().add(2 * 32), 32)
+        };
+        assert_eq!(copied[0], 0xA0);
+        assert_eq!(copied[31], 0xBF);
+
+        // Command 3: UNREGISTER_MESSAGES suppresses COMMAND_COMPLETED but still writes notification.
+        let unreg = COMMAND_COMPLETED;
+        assert_eq!(
+            (m.submit)(
+                acp,
+                UNREGISTER_MESSAGES,
+                103,
+                u32::MAX,
+                (&raw const unreg).cast(),
+                notif_apu + 24,
+            ),
+            S_OK
+        );
+        assert_eq!(notif_word(6), 1);
+        assert!(pop().is_none(), "COMMAND_COMPLETED was unregistered");
+
+        (m.release)(acp);
+        ApuFree(src_staging);
+        ApuFree(notif_ptr);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
     }
 }

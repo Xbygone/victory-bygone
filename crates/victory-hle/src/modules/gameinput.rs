@@ -1,8 +1,11 @@
-//! `gameinput.dll`: input devices from the host. Gamepads come from XInput
-//! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
-//! and runs device callbacks on connect and disconnect.
+//! `gameinput.dll`: input devices from the host. On Windows, prefers the
+//! native PC `GameInput.dll` backend (low-latency gamepads with 4-motor
+//! impulse triggers, native mouse, and Unicode keyboard state) and falls back
+//! to XInput + Win32 keyboard/mouse when `VICTORY_GAMEINPUT_NATIVE=0` or the
+//! system DLL is unavailable. While no gamepad is connected, the keyboard
+//! drives one stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard and mouse
+//! are devices of their own too. A poll thread turns host state into readings
+//! (a new one per change) and runs device and reading callbacks.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -12,8 +15,10 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{
+    Condvar, LazyLock, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -30,10 +35,22 @@ const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 
 /// Input kinds (bits) our devices have.
 const KEYBOARD_KIND: u32 = 0x10;
+const MOUSE_KIND: u32 = 0x20;
 const GAMEPAD_KIND: u32 = 0x4_0000;
 /// Device status of a connected device: connected, input enabled.
 const STATUS_CONNECTED: u32 = 0x3;
 const ASYNC_ENUMERATION: u32 = 1;
+
+/// `GameInputRumbleMotors` bitmasks.
+const RUMBLE_MOTORS_XINPUT: u32 = 0x3;
+const RUMBLE_MOTORS_ALL: u32 = 0xF;
+
+/// `GameInputMouseButtons` bitmasks.
+const MOUSE_LEFT: u32 = 0x01;
+const MOUSE_RIGHT: u32 = 0x02;
+const MOUSE_MIDDLE: u32 = 0x04;
+const MOUSE_BUTTON4: u32 = 0x08;
+const MOUSE_BUTTON5: u32 = 0x10;
 
 /// Gamepad buttons; the title maps each bit to one of its pad buttons.
 const MENU: u32 = 0x1;
@@ -51,11 +68,12 @@ const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
-/// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
+/// Devices: host pad slots, the keyboard's stand-in pad, the keyboard, the mouse.
 const PADS: usize = 4;
 const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
-const DEVICES: usize = PADS + 2;
+const MOUSE: usize = PADS + 2;
+const DEVICES: usize = PADS + 3;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 256;
@@ -80,137 +98,6 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
-/// Opt-in GTA V PC-style keyboard bindings for the stand-in gamepad
-/// (`VICTORY_KBM_GTA=1`). Left stick stays W/A/S/D; right stick is driven by
-/// mouse look (toggled with F2 or `` ` `` / `~`) plus I/J/K/L fallback;
-/// triggers come from LMB (RT) and RMB (LT). `Host::keys()` reports specific
-/// left/right modifiers (`0xA0..=0xA5`) rather than generic `0x10..=0x12`.
-const GTA_BUTTONS: [(u8, u32); 26] = [
-    (0x1B, MENU),           // Esc (also unlocks mouse look)
-    (b'P', MENU),           // Pause / Map
-    (b'V', VIEW),           // Change camera perspective
-    (0xA0, A),              // Left Shift: Sprint
-    (0xA1, A),              // Right Shift: Sprint
-    (0x0D, A),              // Enter: Confirm (menus)
-    (0x20, X),              // Space: Jump / Climb / Vault
-    (b'X', X),              // X fallback
-    (b'R', B),              // Reload / Melee
-    (0x08, B),              // Backspace: Back / Cancel (menus)
-    (b'F', Y),              // Enter / Exit vehicle
-    (0x09, LEFT_SHOULDER),  // Tab: Weapon wheel (LB)
-    (b'Q', RIGHT_SHOULDER), // Q: Take cover / Handbrake (RB)
-    (0xA2, LEFT_STICK),     // Left Ctrl: Crouch / Stealth / Horn (L3)
-    (0xA3, LEFT_STICK),     // Right Ctrl: Crouch / Stealth / Horn (L3)
-    (b'C', RIGHT_STICK),    // C: Look behind / Special (R3)
-    (0x14, RIGHT_STICK),    // Caps Lock: Special (R3)
-    (b'H', RIGHT_STICK),    // H fallback (R3)
-    (b'E', RIGHT),          // E: Interact / Talk (D-pad Right)
-    (0x27, RIGHT),          // Right arrow (D-pad Right)
-    (0x26, UP),             // Up arrow: Phone (D-pad Up)
-    (b'M', UP),             // M: Phone / Menu (D-pad Up)
-    (0x28, DOWN),           // Down arrow: Character wheel / Minimap (D-pad Down)
-    (b'Z', DOWN),           // Z: Expand minimap / Character wheel (D-pad Down)
-    (0x25, LEFT),           // Left arrow (D-pad Left)
-    (b'G', LEFT),           // G: Throw / Context left (D-pad Left)
-];
-
-/// GTA V PC-style keyboard + mouse stand-in pad (`VICTORY_KBM_GTA=1`).
-/// Off by default so the existing keyboard table and tests stay unchanged.
-fn gta_kbm() -> bool {
-    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var_os("VICTORY_KBM_GTA").is_some_and(|v| v != "0" && !v.is_empty())
-    });
-    *ENABLED
-}
-
-/// Mouse-look sensitivity multiplier for `VICTORY_KBM_GTA=1`
-/// (`VICTORY_MOUSE_SENS`, default `1.0`).
-#[cfg(windows)]
-fn mouse_sens() -> f32 {
-    static SENS: LazyLock<f32> = LazyLock::new(|| {
-        std::env::var("VICTORY_MOUSE_SENS")
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(1.0)
-    });
-    *SENS
-}
-
-/// Invert mouse Y axis for `VICTORY_KBM_GTA=1` (`VICTORY_MOUSE_INVERT_Y=1`).
-#[cfg(windows)]
-fn mouse_invert_y() -> bool {
-    static INVERT: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v != "0" && !v.is_empty())
-    });
-    *INVERT
-}
-
-/// Mouse sensitivity multiplier while aiming down sights (`RMB` held) in
-/// `VICTORY_KBM_GTA=1` (`VICTORY_MOUSE_ADS_MULT`, default `0.65`).
-#[cfg(windows)]
-fn mouse_ads_mult() -> f32 {
-    static MULT: LazyLock<f32> = LazyLock::new(|| {
-        std::env::var("VICTORY_MOUSE_ADS_MULT")
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 2.0)
-            .unwrap_or(0.65)
-    });
-    *MULT
-}
-
-/// Low-FPS button tap latching (`VICTORY_INPUT_LATCH`): enabled by default
-/// when `VICTORY_KBM_GTA=1` (disable with `VICTORY_INPUT_LATCH=0`) so brief
-/// clicks or taps between two frames are never dropped.
-fn latch_enabled() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| match std::env::var_os("VICTORY_INPUT_LATCH") {
-        Some(v) => v != "0" && !v.is_empty(),
-        None => gta_kbm(),
-    });
-    *ON
-}
-
-/// Exponentially smoothed mouse-delta to right-stick velocity converter.
-///
-/// The poll loop runs at 125 Hz (8 ms) while 3D gameplay may render at low
-/// framerates (~5 FPS). A 45 ms half-life keeps flicks alive long enough for
-/// the next rendered frame to sample them while settling cleanly to zero.
-#[cfg(any(windows, test))]
-#[derive(Default)]
-struct MouseLook {
-    vx: f32,
-    vy: f32,
-}
-
-#[cfg(any(windows, test))]
-impl MouseLook {
-    const BASE_SENS: f32 = 0.022;
-    const HALF_LIFE_SECS: f32 = 0.045;
-    const DEADZONE: f32 = 0.015;
-
-    fn reset(&mut self) {
-        self.vx = 0.0;
-        self.vy = 0.0;
-    }
-
-    fn step(&mut self, dx: i32, dy: i32, dt: Duration, sens: f32, invert_y: bool) -> (f32, f32) {
-        let dt_secs = dt.as_secs_f32().clamp(0.001, 0.25);
-        let decay = 0.5_f32.powf(dt_secs / Self::HALF_LIFE_SECS);
-        let scale = Self::BASE_SENS * sens;
-        let y_sign = if invert_y { 1.0 } else { -1.0 };
-        self.vx = (self.vx * decay + dx as f32 * scale).clamp(-1.0, 1.0);
-        self.vy = (self.vy * decay + dy as f32 * scale * y_sign).clamp(-1.0, 1.0);
-        if self.vx.abs() < Self::DEADZONE {
-            self.vx = 0.0;
-        }
-        if self.vy.abs() < Self::DEADZONE {
-            self.vy = 0.0;
-        }
-        (self.vx, self.vy)
-    }
-}
-
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -226,7 +113,7 @@ struct PadState {
 
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct KeyState {
     scan_code: u32,
     code_point: u32,
@@ -234,63 +121,171 @@ struct KeyState {
     dead_key: bool,
 }
 
-const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
+/// A mouse reading (`GameInputMouseState`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MouseState {
+    buttons: u32,
+    position_x: i64,
+    position_y: i64,
+    wheel_x: i64,
+    wheel_y: i64,
+}
+
+/// `GameInputBatteryStatus` values (`GameInput.h`).
+const BATTERY_UNKNOWN: i32 = -1;
+const BATTERY_NOT_PRESENT: i32 = 0;
+const BATTERY_DISCHARGING: i32 = 1;
+#[allow(dead_code)]
+const BATTERY_IDLE: i32 = 2;
+#[allow(dead_code)]
+const BATTERY_CHARGING: i32 = 3;
+
+/// `GameInputBatteryState` (`GameInput.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BatteryState {
+    charge_rate: f32,
+    max_charge_rate: f32,
+    remaining_capacity: f32,
+    full_charge_capacity: f32,
+    status: i32,
+}
+
+impl BatteryState {
+    /// Wired / mains-powered device (no battery; 1.0 capacities avoid 0/0 NaNs).
+    const WIRED: BatteryState = BatteryState {
+        charge_rate: 0.0,
+        max_charge_rate: 0.0,
+        remaining_capacity: 1.0,
+        full_charge_capacity: 1.0,
+        status: BATTERY_NOT_PRESENT,
+    };
+
+    #[cfg(windows)]
+    const UNKNOWN: BatteryState = BatteryState {
+        charge_rate: 0.0,
+        max_charge_rate: 0.0,
+        remaining_capacity: 0.0,
+        full_charge_capacity: 0.0,
+        status: BATTERY_UNKNOWN,
+    };
+}
+
+/// `GameInputHapticFeedbackParams` (`GameInput.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct HapticFeedbackParams {
+    waveform_index: u32,
+    duration: u64,
+    intensity: f32,
+    play_count: u32,
+    repeat_delay: u64,
+}
+
+const _: () = assert!(
+    size_of::<KeyState>() == 12
+        && size_of::<PadState>() == 28
+        && size_of::<MouseState>() == 40
+        && align_of::<MouseState>() == 8
+        && std::mem::offset_of!(MouseState, buttons) == 0
+        && std::mem::offset_of!(MouseState, position_x) == 8
+        && std::mem::offset_of!(MouseState, position_y) == 16
+        && std::mem::offset_of!(MouseState, wheel_x) == 24
+        && std::mem::offset_of!(MouseState, wheel_y) == 32
+        && size_of::<BatteryState>() == 20
+        && align_of::<BatteryState>() == 4
+        && std::mem::offset_of!(BatteryState, status) == 16
+        && size_of::<HapticFeedbackParams>() == 32
+        && align_of::<HapticFeedbackParams>() == 8
+        && std::mem::offset_of!(HapticFeedbackParams, duration) == 8
+        && std::mem::offset_of!(HapticFeedbackParams, intensity) == 16
+        && std::mem::offset_of!(HapticFeedbackParams, play_count) == 20
+        && std::mem::offset_of!(HapticFeedbackParams, repeat_delay) == 24
+);
 
 /// Host input, or a fake in tests.
 trait Source: Send {
+    /// Supported `GameInputRumbleMotors` bitmask advertised on pad devices.
+    fn rumble_motors(&self) -> u32 {
+        RUMBLE_MOTORS_XINPUT
+    }
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
-    /// Keys held down; none while the title's window lacks focus.
-    fn keys(&mut self) -> Vec<KeyState>;
-    /// Motor speeds: low frequency (left), high frequency (right).
-    fn rumble(&mut self, slot: usize, low: u16, high: u16);
-    fn mouse_pad(&mut self) -> PadState { PadState::default() }
-    fn driving(&self) -> bool { false }
-}
-
-fn keyboard_pad(keys: &[KeyState], gta: bool, driving: bool) -> PadState {
-    let mut pad = fallback_for(keys, gta);
-    if gta && driving {
-        let held = |vk| keys.iter().any(|k| k.virtual_key == vk);
-        // GTA V PC Vehicle controls:
-        // W = Gas (RT), S = Brake/Reverse (LT), A/D = Steer (LX),
-        // Space = Handbrake (RB), E/Ctrl = Horn (L3), Q = Radio/Weapon.
-        pad.right_trigger = f32::from(held(b'W'));
-        pad.left_trigger = f32::from(held(b'S'));
-        pad.left_y = 0.0;
-        if held(0x20) {
-            pad.buttons &= !X;
-            pad.buttons |= RIGHT_SHOULDER; // Space -> Handbrake (RB)
-        }
-        if held(b'E') {
-            pad.buttons &= !RIGHT;
-            pad.buttons |= LEFT_STICK; // E -> Horn (L3)
-        }
+    /// Writes held keys into `out` (reusing its capacity); empty while unfocused.
+    fn keys(&mut self, out: &mut Vec<KeyState>);
+    /// Current mouse state, `None` when no mouse is present.
+    fn mouse(&mut self) -> Option<MouseState>;
+    /// Motor levels (`0.0..=1.0`): `[low, high, left_trigger, right_trigger]`.
+    fn rumble(&mut self, slot: usize, motors: [f32; 4]);
+    /// Current battery state for host pad `slot`, or `None` when unavailable.
+    fn battery_state(&mut self, _slot: usize) -> Option<BatteryState> {
+        None
     }
-    pad
+    /// Creates a force-feedback effect on host pad `slot` (`IGameInputDevice` slot `0x30`).
+    fn create_force_feedback_effect(
+        &mut self,
+        _slot: usize,
+        _motor_index: u32,
+        _params: *const c_void,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        if !out.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { out.write(std::ptr::null_mut()) };
+        }
+        E_NOTIMPL
+    }
+    /// Whether force-feedback motor `motor_index` on host pad `slot` is powered on (`0x38`).
+    fn is_force_feedback_motor_powered_on(&mut self, _slot: usize, _motor_index: u32) -> bool {
+        false
+    }
+    /// Sets master gain on force-feedback motor `motor_index` of host pad `slot` (`0x40`).
+    fn set_force_feedback_motor_gain(
+        &mut self,
+        _slot: usize,
+        _motor_index: u32,
+        _master_gain: f32,
+    ) {
+    }
+    /// Sets haptic motor state on host pad `slot` (`0x48`).
+    fn set_haptic_motor_state(
+        &mut self,
+        _slot: usize,
+        _motor_index: u32,
+        _params: Option<HapticFeedbackParams>,
+    ) -> HRESULT {
+        E_NOTIMPL
+    }
 }
 
-fn fallback_for(keys: &[KeyState], gta: bool) -> PadState {
-    let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    let table: &[(u8, u32)] = if gta { &GTA_BUTTONS } else { &FALLBACK_BUTTONS };
+fn fallback_with(on: impl Fn(u8) -> f32) -> PadState {
     PadState {
-        buttons: table
+        buttons: FALLBACK_BUTTONS
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: if gta { 0.0 } else { on(b'Z') },
-        right_trigger: if gta { 0.0 } else { on(b'C') },
+        left_trigger: on(b'Z'),
+        right_trigger: on(b'C'),
         left_x: on(b'D') - on(b'A'),
         left_y: on(b'W') - on(b'S'),
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
     }
+}
+
+fn fallback(keys: &[KeyState]) -> PadState {
+    fallback_with(|vk| {
+        if keys.iter().any(|k| k.virtual_key == vk) {
+            1.0
+        } else {
+            0.0
+        }
+    })
+}
+
+fn fallback_vks(vks: &[u8]) -> PadState {
+    fallback_with(|vk| if vks.contains(&vk) { 1.0 } else { 0.0 })
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -305,6 +300,14 @@ fn merged(a: PadState, b: PadState) -> PadState {
         left_y: further(a.left_y, b.left_y),
         right_x: further(a.right_x, b.right_x),
         right_y: further(a.right_y, b.right_y),
+    }
+}
+
+fn clamp_motor(level: f32) -> f32 {
+    if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        0.0
     }
 }
 
@@ -359,22 +362,35 @@ struct DeviceInfo {
     capabilities: u32,
     supported_input: u32,
     rumble_motors: u32,
-    /// Counts and optional detail pointers.
-    rest: [u64; 26],
+    /// Report, controller, and touch counts (`0x70..0x90`).
+    counts_0: [u32; 8],
+    force_feedback_motor_count: u32,
+    haptic_feedback_motor_count: u32,
+    /// String count and descriptor size (`0x98..0xa0`).
+    counts_1: [u32; 2],
+    /// Optional detail pointers (`0xa0..0x140`).
+    ptrs: [u64; 20],
 }
 
-const _: () = assert!(std::mem::offset_of!(DeviceInfo, id) == 0x20);
+const _: () = assert!(
+    size_of::<DeviceInfo>() == 0x140
+        && std::mem::offset_of!(DeviceInfo, id) == 0x20
+        && std::mem::offset_of!(DeviceInfo, supported_input) == 0x68
+        && std::mem::offset_of!(DeviceInfo, rumble_motors) == 0x6c
+        && std::mem::offset_of!(DeviceInfo, force_feedback_motor_count) == 0x90
+        && std::mem::offset_of!(DeviceInfo, haptic_feedback_motor_count) == 0x94
+);
 
 fn kind(index: usize) -> u32 {
-    if index == KEYBOARD {
-        KEYBOARD_KIND
-    } else {
-        GAMEPAD_KIND
+    match index {
+        KEYBOARD => KEYBOARD_KIND,
+        MOUSE => MOUSE_KIND,
+        _ => GAMEPAD_KIND,
     }
 }
 
 impl Device {
-    fn new(index: usize) -> Device {
+    fn new(index: usize, pad_rumble_motors: u32) -> Device {
         let mut id = [0; 32];
         id[..7].copy_from_slice(b"victory");
         id[31] = index as u8 + 1;
@@ -383,8 +399,11 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency.
-            rumble_motors: if index <= FALLBACK { 0x3 } else { 0 },
+            rumble_motors: if index <= FALLBACK {
+                pad_rumble_motors
+            } else {
+                0
+            },
             ..Default::default()
         };
         Device {
@@ -405,6 +424,13 @@ impl Device {
 enum Value {
     Pad(PadState),
     Keys(Vec<KeyState>),
+    Mouse(MouseState),
+}
+
+impl Value {
+    fn matches_keys(&self, keys: &[KeyState]) -> bool {
+        matches!(self, Value::Keys(prev) if prev.as_slice() == keys)
+    }
 }
 
 #[repr(C)]
@@ -422,12 +448,19 @@ impl Reading {
         match self.value {
             Value::Pad(_) => GAMEPAD_KIND,
             Value::Keys(_) => KEYBOARD_KIND,
+            Value::Mouse(_) => MOUSE_KIND,
         }
     }
 }
 
 /// A counted reference to a reading.
 struct Ref(NonNull<Reading>);
+
+// SAFETY: `Reading` is immutable after creation except for its atomic refcount,
+// and `device` points into a permanently live `Hub`.
+unsafe impl Send for Ref {}
+// SAFETY: as above.
+unsafe impl Sync for Ref {}
 
 impl Ref {
     fn new(reading: Reading) -> Ref {
@@ -438,6 +471,13 @@ impl Ref {
     fn share(&self) -> *const Reading {
         reading_add_ref(self.0.as_ptr());
         self.0.as_ptr()
+    }
+}
+
+impl Clone for Ref {
+    fn clone(&self) -> Ref {
+        reading_add_ref(self.0.as_ptr());
+        Ref(self.0)
     }
 }
 
@@ -456,6 +496,7 @@ impl Drop for Ref {
 }
 
 type DeviceCallback = extern "system" fn(u64, *mut c_void, *const Device, u64, u32, u32);
+type ReadingCallback = extern "system" fn(u64, *mut c_void, *const Reading, bool);
 
 #[derive(Clone, Copy)]
 struct Registration {
@@ -474,8 +515,8 @@ impl Registration {
             && (self.device == 0 || self.device == &devices[index] as *const Device as usize)
     }
 
-    fn event(&self, device: usize, timestamp: u64, current: u32, previous: u32) -> Event {
-        Event {
+    fn event(&self, device: usize, timestamp: u64, current: u32, previous: u32) -> DeviceEvent {
+        DeviceEvent {
             registration: *self,
             device,
             timestamp,
@@ -485,7 +526,51 @@ impl Registration {
     }
 }
 
-struct Event {
+struct ReadingRegistration {
+    token: u64,
+    /// One device's address, or 0 for any.
+    device: usize,
+    kind: u32,
+    threshold: f32,
+    context: usize,
+    callback: ReadingCallback,
+    last_pad: [Option<PadState>; PADS + 1],
+}
+
+fn pad_exceeds_threshold(prev: PadState, curr: PadState, threshold: f32) -> bool {
+    prev.buttons != curr.buttons
+        || (curr.left_trigger - prev.left_trigger).abs() >= threshold
+        || (curr.right_trigger - prev.right_trigger).abs() >= threshold
+        || (curr.left_x - prev.left_x).abs() >= threshold
+        || (curr.left_y - prev.left_y).abs() >= threshold
+        || (curr.right_x - prev.right_x).abs() >= threshold
+        || (curr.right_y - prev.right_y).abs() >= threshold
+}
+
+impl ReadingRegistration {
+    fn matches(&mut self, devices: &[Device; DEVICES], index: usize, reading: &Reading) -> bool {
+        if reading.kind() & self.kind == 0 {
+            return false;
+        }
+        if self.device != 0 && self.device != &devices[index] as *const Device as usize {
+            return false;
+        }
+        if let Value::Pad(pad) = reading.value
+            && index <= FALLBACK
+        {
+            if self.threshold > 0.0
+                && let Some(prev) = self.last_pad[index]
+                && !pad_exceeds_threshold(prev, pad, self.threshold)
+            {
+                return false;
+            }
+            self.last_pad[index] = Some(pad);
+        }
+        true
+    }
+}
+
+struct DeviceEvent {
     registration: Registration,
     device: usize,
     timestamp: u64,
@@ -493,39 +578,16 @@ struct Event {
     previous: u32,
 }
 
-#[derive(Default)]
-struct Latch {
-    /// Last buttons seen in a poll (for rising-edge detection).
-    prev_buttons: u32,
-    /// Rising-edge buttons held until `current_reading` observes them once.
-    held_buttons: u32,
-    /// Timestamp of last `current_reading` on this slot.
-    last_read: u64,
+struct ReadingEvent {
+    token: u64,
+    context: usize,
+    callback: ReadingCallback,
+    reading: Ref,
 }
 
-impl Latch {
-    fn hold_pad(&mut self, mut pad: PadState, now: u64, enabled: bool) -> PadState {
-        if !enabled {
-            self.prev_buttons = pad.buttons;
-            self.held_buttons = 0;
-            return pad;
-        }
-        let rising = pad.buttons & !self.prev_buttons;
-        self.prev_buttons = pad.buttons;
-        // Only latch while the title is actively reading this device (within 2s).
-        if self.last_read != 0 && now.saturating_sub(self.last_read) < 2_000_000 {
-            self.held_buttons |= rising;
-            pad.buttons |= self.held_buttons;
-        } else {
-            self.held_buttons = 0;
-        }
-        pad
-    }
-
-    fn consumed(&mut self, now: u64) {
-        self.last_read = now;
-        self.held_buttons = 0;
-    }
+enum Event {
+    Device(DeviceEvent),
+    Reading(ReadingEvent),
 }
 
 #[derive(Default)]
@@ -533,28 +595,40 @@ struct Slot {
     connected: bool,
     sequence: u64,
     history: VecDeque<Ref>,
-    latch: Latch,
 }
 
-struct State {
-    slots: [Slot; DEVICES],
+#[derive(Default)]
+struct CallbackState {
     callbacks: Vec<Registration>,
+    reading_callbacks: Vec<ReadingRegistration>,
     /// Asynchronous enumerations, delivered by the next poll.
-    pending: Vec<Event>,
-    /// Device callbacks running now: token and thread.
+    pending: Vec<DeviceEvent>,
+    /// Callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+}
+
+struct Poller {
+    source: Box<dyn Source>,
+    keys_buf: Vec<KeyState>,
 }
 
 pub struct Hub {
     object: Object,
     devices: [Device; DEVICES],
-    /// Apart from the state: XInput can be slow, and the title reads
+    /// Lock order: `poller` -> `slots` -> `callbacks`.
+    /// Apart from `slots`: host polling can be slow, and the title reads
     /// readings every frame.
-    source: Mutex<Box<dyn Source>>,
+    poller: Mutex<Poller>,
     /// The title sees one pad ([`one_pad`]).
     one_pad: bool,
-    state: Mutex<State>,
-    /// A device callback returned.
+    /// Per-device reading history; read-shared on the per-frame hot path.
+    slots: RwLock<[Slot; DEVICES]>,
+    /// Lock-free mirror of `slots[i].connected` for `GetDeviceStatus`.
+    connected: [AtomicBool; DEVICES],
+    /// Set when `callbacks.pending` is non-empty so idle polls skip locking `callbacks`.
+    has_pending: AtomicBool,
+    callbacks: Mutex<CallbackState>,
+    /// A callback returned.
     returned: Condvar,
 }
 
@@ -562,8 +636,16 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn read_lock<T: ?Sized>(rw: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    rw.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_lock<T: ?Sized>(rw: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    rw.write().unwrap_or_else(PoisonError::into_inner)
+}
+
 // SAFETY: the back pointers are set before the hub is shared and never
-// change; what changes sits behind the mutex or is atomic.
+// change; what changes sits behind locks or is atomic.
 unsafe impl Send for Hub {}
 // SAFETY: as above.
 unsafe impl Sync for Hub {}
@@ -577,20 +659,22 @@ fn now() -> u64 {
 
 impl Hub {
     fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
+        let motors = source.rumble_motors();
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
                 hub: std::ptr::null(),
             },
-            devices: std::array::from_fn(Device::new),
-            source: Mutex::new(source),
-            one_pad,
-            state: Mutex::new(State {
-                slots: Default::default(),
-                callbacks: Vec::new(),
-                pending: Vec::new(),
-                running: Vec::new(),
+            devices: std::array::from_fn(|i| Device::new(i, motors)),
+            poller: Mutex::new(Poller {
+                source,
+                keys_buf: Vec::new(),
             }),
+            one_pad,
+            slots: RwLock::new(Default::default()),
+            connected: std::array::from_fn(|_| AtomicBool::new(false)),
+            has_pending: AtomicBool::new(false),
+            callbacks: Mutex::new(CallbackState::default()),
             returned: Condvar::new(),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
@@ -616,137 +700,282 @@ impl Hub {
         hub
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
-        lock(&self.state)
+    fn slots(&self) -> RwLockReadGuard<'_, [Slot; DEVICES]> {
+        read_lock(&self.slots)
     }
 
-    /// Reads the host once; device callbacks run on the calling thread.
+    fn callbacks(&self) -> MutexGuard<'_, CallbackState> {
+        lock(&self.callbacks)
+    }
+
+    /// Reads the host once; device and reading callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse, driving) = {
-            let mut source = lock(&self.source);
+        let events = {
+            let mut poller = lock(&self.poller);
+            let Poller { source, keys_buf } = &mut *poller;
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys(), source.mouse_pad(), source.driving())
+            source.keys(keys_buf);
+            let mouse = source.mouse();
+
+            let pad_targets: [Option<PadState>; PADS + 1] = if self.one_pad {
+                let combined = pads.into_iter().flatten().fold(fallback(keys_buf), merged);
+                [None, None, None, None, Some(combined)]
+            } else {
+                let any_pad = pads.iter().any(Option::is_some);
+                let fb = (!any_pad).then(|| fallback(keys_buf));
+                [pads[0], pads[1], pads[2], pads[3], fb]
+            };
+
+            // Fast path: when no device connected/disconnected, no reading value
+            // changed, and no async enumeration is pending, avoid write locks,
+            // callback locks, and allocations entirely.
+            if !self.has_pending.load(Ordering::Acquire) {
+                let slots = self.slots();
+                let pads_same = (0..=FALLBACK).all(|i| slot_pad_unchanged(&slots[i], pad_targets[i]));
+                let keys_same = slots[KEYBOARD].connected
+                    && slots[KEYBOARD]
+                        .history
+                        .back()
+                        .is_some_and(|r| r.value.matches_keys(keys_buf));
+                let mouse_same = slot_mouse_unchanged(&slots[MOUSE], mouse);
+                if pads_same && keys_same && mouse_same {
+                    return;
+                }
+            }
+
+            let now = now();
+            let mut slots = write_lock(&self.slots);
+            let mut transitions: Vec<(usize, u32, u32)> = Vec::new();
+            let mut new_readings: Vec<(usize, Ref)> = Vec::new();
+
+            for (i, pad) in pad_targets.into_iter().enumerate() {
+                update_slot(
+                    &self.devices,
+                    &self.connected[i],
+                    &mut slots[i],
+                    i,
+                    pad.map(Value::Pad),
+                    now,
+                    &mut transitions,
+                    &mut new_readings,
+                );
+            }
+
+            let keys_changed = !slots[KEYBOARD].connected
+                || slots[KEYBOARD]
+                    .history
+                    .back()
+                    .is_none_or(|r| !r.value.matches_keys(keys_buf));
+            if keys_changed {
+                update_slot(
+                    &self.devices,
+                    &self.connected[KEYBOARD],
+                    &mut slots[KEYBOARD],
+                    KEYBOARD,
+                    Some(Value::Keys(keys_buf.clone())),
+                    now,
+                    &mut transitions,
+                    &mut new_readings,
+                );
+            }
+
+            update_slot(
+                &self.devices,
+                &self.connected[MOUSE],
+                &mut slots[MOUSE],
+                MOUSE,
+                mouse.map(Value::Mouse),
+                now,
+                &mut transitions,
+                &mut new_readings,
+            );
+
+            let mut events = Vec::new();
+            let need_cb = !transitions.is_empty()
+                || !new_readings.is_empty()
+                || self.has_pending.load(Ordering::Acquire);
+            if need_cb {
+                let mut cb = self.callbacks();
+                if !cb.pending.is_empty() {
+                    events.extend(cb.pending.drain(..).map(Event::Device));
+                    self.has_pending.store(false, Ordering::Release);
+                }
+                for (index, current, previous) in transitions {
+                    events.extend(
+                        cb.callbacks
+                            .iter()
+                            .filter(|r| {
+                                r.matches(&self.devices, index) && r.status & STATUS_CONNECTED != 0
+                            })
+                            .map(|r| Event::Device(r.event(index, now, current, previous))),
+                    );
+                }
+                if !cb.reading_callbacks.is_empty() {
+                    for (index, reading_ref) in &new_readings {
+                        for r in &mut cb.reading_callbacks {
+                            if r.matches(&self.devices, *index, reading_ref) {
+                                events.push(Event::Reading(ReadingEvent {
+                                    token: r.token,
+                                    context: r.context,
+                                    callback: r.callback,
+                                    reading: reading_ref.clone(),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            events
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse, driving);
-        self.deliver(events);
+        if !events.is_empty() {
+            self.deliver(events);
+        }
     }
 
-    /// Runs callbacks, never under our lock: they call back into us. One
+    /// Runs callbacks, never under our locks: they call back into us. One
     /// unregistered since the event was taken does not run, and
     /// `UnregisterCallback` waits for one that runs.
     fn deliver(&self, events: Vec<Event>) {
         let me = std::thread::current().id();
-        for e in events {
-            let r = e.registration;
-            {
-                let mut state = self.state();
-                if !state.callbacks.iter().any(|c| c.token == r.token) {
-                    continue;
+        for event in events {
+            match event {
+                Event::Device(e) => {
+                    let r = e.registration;
+                    {
+                        let mut cb = self.callbacks();
+                        if !cb.callbacks.iter().any(|c| c.token == r.token) {
+                            continue;
+                        }
+                        cb.running.push((r.token, me));
+                    }
+                    (r.callback)(
+                        r.token,
+                        r.context as *mut c_void,
+                        &self.devices[e.device],
+                        e.timestamp,
+                        e.current,
+                        e.previous,
+                    );
+                    let mut cb = self.callbacks();
+                    if let Some(i) = cb.running.iter().position(|&x| x == (r.token, me)) {
+                        cb.running.swap_remove(i);
+                    }
+                    self.returned.notify_all();
                 }
-                state.running.push((r.token, me));
+                Event::Reading(e) => {
+                    {
+                        let mut cb = self.callbacks();
+                        if !cb.reading_callbacks.iter().any(|c| c.token == e.token) {
+                            continue;
+                        }
+                        cb.running.push((e.token, me));
+                    }
+                    (e.callback)(
+                        e.token,
+                        e.context as *mut c_void,
+                        e.reading.0.as_ptr(),
+                        false,
+                    );
+                    drop(e.reading);
+                    let mut cb = self.callbacks();
+                    if let Some(i) = cb.running.iter().position(|&x| x == (e.token, me)) {
+                        cb.running.swap_remove(i);
+                    }
+                    self.returned.notify_all();
+                }
             }
-            (r.callback)(
-                r.token,
-                r.context as *mut c_void,
-                &self.devices[e.device],
-                e.timestamp,
-                e.current,
-                e.previous,
-            );
-            let mut state = self.state();
-            if let Some(i) = state.running.iter().position(|&x| x == (r.token, me)) {
-                state.running.swap_remove(i);
-            }
-            self.returned.notify_all();
         }
     }
 
+    /// O(1) lookup of a device pointer belonging to this hub.
     fn index(&self, device: *const Device) -> Option<usize> {
-        self.devices.iter().position(|d| std::ptr::eq(d, device))
+        let base = self.devices.as_ptr() as usize;
+        let diff = (device as usize).checked_sub(base)?;
+        let stride = size_of::<Device>();
+        if diff.is_multiple_of(stride) {
+            let index = diff / stride;
+            if index < DEVICES {
+                return Some(index);
+            }
+        }
+        None
     }
 }
 
-impl State {
-    fn poll(
-        &mut self,
-        devices: &[Device; DEVICES],
-        one_pad: bool,
-        pads: [Option<PadState>; PADS],
-        keys: Vec<KeyState>,
-        mouse: PadState,
-        driving: bool,
-    ) -> Vec<Event> {
-        let now = now();
-        let mut events = std::mem::take(&mut self.pending);
-        if one_pad {
-            let pad = pads.into_iter().flatten().fold(merged(keyboard_pad(&keys, gta_kbm(), driving), mouse), merged);
-            self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
-            self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
-            return events;
+fn slot_pad_unchanged(slot: &Slot, target: Option<PadState>) -> bool {
+    match target {
+        None => !slot.connected,
+        Some(pad) => {
+            slot.connected
+                && slot
+                    .history
+                    .back()
+                    .is_some_and(|r| matches!(r.value, Value::Pad(p) if p == pad))
         }
-        let any_pad = pads.iter().any(Option::is_some);
-        for (slot, pad) in pads.into_iter().enumerate() {
-            self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
-        }
-        let fallback = (!any_pad).then(|| Value::Pad(merged(keyboard_pad(&keys, gta_kbm(), driving), mouse)));
-        self.update(devices, FALLBACK, fallback, now, &mut events);
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
-        events
     }
+}
 
-    /// Records a device's state: a reading when it changed, callbacks when
-    /// the device came or went.
-    fn update(
-        &mut self,
-        devices: &[Device; DEVICES],
-        index: usize,
-        value: Option<Value>,
-        now: u64,
-        events: &mut Vec<Event>,
-    ) {
-        let slot = &mut self.slots[index];
-        let value = value.map(|v| match v {
-            Value::Pad(pad) => Value::Pad(slot.latch.hold_pad(pad, now, latch_enabled())),
-            other => other,
+fn slot_mouse_unchanged(slot: &Slot, target: Option<MouseState>) -> bool {
+    match target {
+        None => !slot.connected,
+        Some(mouse) => {
+            slot.connected
+                && slot
+                    .history
+                    .back()
+                    .is_some_and(|r| matches!(r.value, Value::Mouse(m) if m == mouse))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_slot(
+    devices: &[Device; DEVICES],
+    connected_flag: &AtomicBool,
+    slot: &mut Slot,
+    index: usize,
+    value: Option<Value>,
+    now: u64,
+    transitions: &mut Vec<(usize, u32, u32)>,
+    new_readings: &mut Vec<(usize, Ref)>,
+) {
+    let was = slot.connected;
+    slot.connected = value.is_some();
+    if was != slot.connected {
+        connected_flag.store(slot.connected, Ordering::Release);
+    }
+    if let Some(value) = value
+        && (!was || slot.history.back().is_none_or(|r| r.value != value))
+    {
+        slot.sequence += 1;
+        if slot.history.len() == HISTORY {
+            slot.history.pop_front();
+        }
+        let reading = Ref::new(Reading {
+            vtable: &READING,
+            refs: AtomicU32::new(1),
+            device: &devices[index],
+            sequence: slot.sequence,
+            timestamp: now,
+            value,
         });
-        let was = slot.connected;
-        slot.connected = value.is_some();
-        if let Some(value) = value
-            && (!was || slot.history.back().is_none_or(|r| r.value != value))
-        {
-            slot.sequence += 1;
-            if slot.history.len() == HISTORY {
-                slot.history.pop_front();
-            }
-            slot.history.push_back(Ref::new(Reading {
-                vtable: &READING,
-                refs: AtomicU32::new(1),
-                device: &devices[index],
-                sequence: slot.sequence,
-                timestamp: now,
-                value,
-            }));
-        }
-        if was != slot.connected {
-            tracing::info!(device = index, connected = !was, "input device");
-            let (current, previous) = if was {
-                (0, STATUS_CONNECTED)
-            } else {
-                (STATUS_CONNECTED, 0)
-            };
-            events.extend(
-                self.callbacks
-                    .iter()
-                    .filter(|r| r.matches(devices, index) && r.status & STATUS_CONNECTED != 0)
-                    .map(|r| r.event(index, now, current, previous)),
-            );
-        }
+        new_readings.push((index, reading.clone()));
+        slot.history.push_back(reading);
+    }
+    if was != slot.connected {
+        tracing::info!(device = index, connected = !was, "input device");
+        let (current, previous) = if was {
+            (0, STATUS_CONNECTED)
+        } else {
+            (STATUS_CONNECTED, 0)
+        };
+        transitions.push((index, current, previous));
     }
 }
 
 #[cfg(windows)]
 fn host() -> Box<dyn Source> {
-    Box::new(host::Host::default())
+    host::create_source(host::native_enabled())
 }
 
 #[cfg(not(windows))]
@@ -756,10 +985,13 @@ fn host() -> Box<dyn Source> {
         fn pad(&mut self, _: usize) -> Option<PadState> {
             None
         }
-        fn keys(&mut self) -> Vec<KeyState> {
-            Vec::new()
+        fn keys(&mut self, out: &mut Vec<KeyState>) {
+            out.clear();
         }
-        fn rumble(&mut self, _: usize, _: u16, _: u16) {}
+        fn mouse(&mut self) -> Option<MouseState> {
+            None
+        }
+        fn rumble(&mut self, _: usize, _: [f32; 4]) {}
     }
     Box::new(Nothing)
 }
@@ -822,43 +1054,35 @@ extern "system" fn timestamp(_: This) -> u64 {
 
 extern "system" fn current_reading(
     this: This,
-    kind: u32,
+    input_kind: u32,
     device: *const Device,
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    let mut state = hub.state();
-    let read_at = now();
-    let picked = if device.is_null() {
-        (0..DEVICES)
-            .filter(|&i| state.slots[i].connected)
-            .filter_map(|i| {
-                state.slots[i]
-                    .history
-                    .back()
-                    .filter(|r| r.kind() & kind != 0)
-                    .map(|r| (i, r.timestamp))
-            })
-            .max_by_key(|&(_, ts)| ts)
-            .map(|(i, _)| i)
+    let dev_index = if device.is_null() {
+        None
     } else {
         match hub.index(device) {
+            Some(i) => Some(i),
             None => return fail(out, E_INVALIDARG),
-            Some(i) if !state.slots[i].connected => return fail(out, DEVICE_DISCONNECTED),
-            Some(i) => state.slots[i]
-                .history
-                .back()
-                .filter(|r| r.kind() & kind != 0)
-                .map(|_| i),
         }
     };
-    if let Some(i) = picked {
-        state.slots[i].latch.consumed(read_at);
-    }
-    let found = picked.and_then(|i| state.slots[i].history.back());
+    let slots = hub.slots();
+    let found = match dev_index {
+        None => (0..DEVICES)
+            .filter(|&i| kind(i) & input_kind != 0 && slots[i].connected)
+            .filter_map(|i| slots[i].history.back())
+            .max_by_key(|r| r.timestamp),
+        Some(i) => {
+            if !slots[i].connected {
+                return fail(out, DEVICE_DISCONNECTED);
+            }
+            slots[i].history.back().filter(|r| r.kind() & input_kind != 0)
+        }
+    };
     tracing::trace!(
-        kind = format_args!("{kind:#x}"),
-        device = ?hub.index(device),
+        kind = format_args!("{input_kind:#x}"),
+        device = ?dev_index,
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
@@ -869,7 +1093,7 @@ extern "system" fn current_reading(
 fn relative(
     this: This,
     reference: *const Reading,
-    kind: u32,
+    input_kind: u32,
     device: *const Device,
     out: Out,
     forward: bool,
@@ -889,15 +1113,15 @@ fn relative(
     if !device.is_null() && !std::ptr::eq(device, reference.device) {
         return fail(out, E_INVALIDARG);
     }
-    let state = hub.state();
-    let history = &state.slots[index].history;
+    let slots = hub.slots();
+    let history = &slots[index].history;
     if history
         .front()
         .is_none_or(|oldest| reference.sequence < oldest.sequence)
     {
         return fail(out, REFERENCE_TOO_OLD);
     }
-    let wanted = |r: &&Ref| r.kind() & kind != 0;
+    let wanted = |r: &&Ref| r.kind() & input_kind != 0;
     let found = if forward {
         history
             .iter()
@@ -915,20 +1139,20 @@ fn relative(
 extern "system" fn next_reading(
     this: This,
     reference: *const Reading,
-    kind: u32,
+    input_kind: u32,
     device: *const Device,
     out: Out,
 ) -> HRESULT {
-    relative(this, reference, kind, device, out, true)
+    relative(this, reference, input_kind, device, out, true)
 }
 extern "system" fn previous_reading(
     this: This,
     reference: *const Reading,
-    kind: u32,
+    input_kind: u32,
     device: *const Device,
     out: Out,
 ) -> HRESULT {
-    relative(this, reference, kind, device, out, false)
+    relative(this, reference, input_kind, device, out, false)
 }
 /// The device's reading at `time`, among those still kept.
 extern "system" fn temporal_reading(
@@ -941,8 +1165,8 @@ extern "system" fn temporal_reading(
     let Some(index) = hub.index(device) else {
         return fail(out, E_INVALIDARG);
     };
-    let state = hub.state();
-    let history = &state.slots[index].history;
+    let slots = hub.slots();
+    let history = &slots[index].history;
     hand(out, history.iter().rev().find(|r| r.timestamp <= time))
 }
 
@@ -956,19 +1180,49 @@ fn token(out: *mut u64) -> HRESULT {
     S_OK
 }
 
-// shortcut: reading callbacks never run; the title registers none
-// (it polls).
+fn fail_token(out: *mut u64, hr: HRESULT) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: checked non-null.
+        unsafe { out.write(0) };
+    }
+    hr
+}
+
 extern "system" fn register_reading(
-    _: This,
-    _device: *const c_void,
-    _kind: u32,
-    _threshold: f32,
-    _context: *mut c_void,
-    _callback: *const c_void,
+    this: This,
+    device: *const Device,
+    input_kind: u32,
+    threshold: f32,
+    context: *mut c_void,
+    callback: Option<ReadingCallback>,
     out: *mut u64,
 ) -> HRESULT {
-    tracing::warn!("input reading callbacks are never called");
-    token(out)
+    let Some(callback) = callback else {
+        return fail_token(out, E_INVALIDARG);
+    };
+    if input_kind == 0 || !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+        return fail_token(out, E_INVALIDARG);
+    }
+    let hub = hub(this);
+    if !device.is_null() && hub.index(device).is_none() {
+        return fail_token(out, E_INVALIDARG);
+    }
+    let tok = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let registration = ReadingRegistration {
+        token: tok,
+        device: device as usize,
+        kind: input_kind,
+        threshold,
+        context: context as usize,
+        callback,
+        last_pad: [None; PADS + 1],
+    };
+    hub.callbacks().reading_callbacks.push(registration);
+    if !out.is_null() {
+        // SAFETY: checked non-null.
+        unsafe { out.write(tok) };
+    }
+    S_OK
 }
 
 /// Device callbacks run on our poll thread when a device comes or goes.
@@ -978,7 +1232,7 @@ extern "system" fn register_reading(
 extern "system" fn register_device(
     this: This,
     device: *const Device,
-    kind: u32,
+    input_kind: u32,
     status: u32,
     enumeration: u32,
     context: *mut c_void,
@@ -986,43 +1240,48 @@ extern "system" fn register_device(
     out: *mut u64,
 ) -> HRESULT {
     let Some(callback) = callback else {
-        return E_INVALIDARG;
+        return fail_token(out, E_INVALIDARG);
     };
     let hub = hub(this);
     let registration = Registration {
         token: NEXT_TOKEN.fetch_add(1, Ordering::Relaxed),
         device: device as usize,
-        kind,
+        kind: input_kind,
         status,
         context: context as usize,
         callback,
     };
     let mut found = Vec::new();
     {
-        let mut state = hub.state();
+        // Respect lock order: `slots` -> `callbacks`.
+        let slots = hub.slots();
+        let mut cb = hub.callbacks();
         if enumeration != 0 && status & STATUS_CONNECTED != 0 {
             let now = now();
             found = (0..DEVICES)
-                .filter(|&i| state.slots[i].connected && registration.matches(&hub.devices, i))
+                .filter(|&i| slots[i].connected && registration.matches(&hub.devices, i))
                 .map(|i| registration.event(i, now, STATUS_CONNECTED, 0))
                 .collect();
         }
         tracing::info!(
-            kind = format_args!("{kind:#x}"),
+            kind = format_args!("{input_kind:#x}"),
             enumeration,
             devices = found.len(),
             "input device callback"
         );
-        state.callbacks.push(registration);
-        if enumeration == ASYNC_ENUMERATION {
-            state.pending.append(&mut found);
+        cb.callbacks.push(registration);
+        if enumeration == ASYNC_ENUMERATION && !found.is_empty() {
+            cb.pending.append(&mut found);
+            hub.has_pending.store(true, Ordering::Release);
         }
     }
     if !out.is_null() {
         // SAFETY: checked non-null.
         unsafe { out.write(registration.token) };
     }
-    hub.deliver(found);
+    if !found.is_empty() {
+        hub.deliver(found.into_iter().map(Event::Device).collect());
+    }
     S_OK
 }
 /// Guide button and keyboard layout callbacks: neither ever changes here.
@@ -1037,14 +1296,19 @@ extern "system" fn register_other(
 }
 
 fn forget(this: This, token: u64) {
-    let mut state = hub(this).state();
-    state.callbacks.retain(|r| r.token != token);
-    state.pending.retain(|e| e.registration.token != token);
+    let hub = hub(this);
+    let mut cb = hub.callbacks();
+    cb.callbacks.retain(|r| r.token != token);
+    cb.reading_callbacks.retain(|r| r.token != token);
+    cb.pending.retain(|e| e.registration.token != token);
+    if cb.pending.is_empty() {
+        hub.has_pending.store(false, Ordering::Release);
+    }
 }
 extern "system" fn stop_callback(this: This, token: u64) {
     forget(this, token);
 }
-/// Stops the callback, then waits up to `timeout` Ãƒâ€šÃ‚Âµs for a call of it that
+/// Stops the callback, then waits up to `timeout` µs for a call of it that
 /// is running; false on time-out, or from inside that callback (it cannot
 /// wait for itself), as documented. Either way it is never called again.
 extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> bool {
@@ -1052,22 +1316,22 @@ extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> 
     let hub = hub(this);
     let me = std::thread::current().id();
     let deadline = Instant::now().checked_add(Duration::from_micros(timeout));
-    let mut state = hub.state();
+    let mut cb = hub.callbacks();
     loop {
-        let running = state.running.iter().filter(|r| r.0 == token);
+        let running = cb.running.iter().filter(|r| r.0 == token);
         if running.clone().any(|r| r.1 == me) {
             return false;
         }
         if running.count() == 0 {
             return true;
         }
-        state = match deadline {
-            None => hub.returned.wait(state).unwrap_or_else(PoisonError::into_inner),
+        cb = match deadline {
+            None => hub.returned.wait(cb).unwrap_or_else(PoisonError::into_inner),
             Some(deadline) => {
                 let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                     return false;
                 };
-                let waited = hub.returned.wait_timeout(state, left);
+                let waited = hub.returned.wait_timeout(cb, left);
                 waited.unwrap_or_else(PoisonError::into_inner).0
             }
         };
@@ -1146,16 +1410,173 @@ extern "system" fn device_info(this: *const Device) -> *const DeviceInfo {
 extern "system" fn device_status(this: *const Device) -> u32 {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
-    if device.hub().state().slots[device.index].connected {
+    if device.hub().connected[device.index].load(Ordering::Acquire) {
         STATUS_CONNECTED
     } else {
         0
     }
 }
-// shortcut: trigger motors are dropped (XInput has none). The host API that
-// drives them without a redistributable is Windows.Gaming.Input (WinRT
-// `Gamepad.Vibration`), which needs WinRT bindings this crate lacks outside
-// diagnostics builds; the title sends trigger levels in slot 0x50.
+fn device_is_pad(device: &Device) -> bool {
+    device.index < PADS || (device.hub().one_pad && device.index == FALLBACK)
+}
+
+extern "system" fn get_battery_state(this: *const Device, out: *mut BatteryState) {
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: one of our devices.
+    let device = unsafe { &*this };
+    let state = if !device_is_pad(device) {
+        BatteryState::WIRED
+    } else {
+        let mut poller = lock(&device.hub().poller);
+        if device.hub().one_pad {
+            (0..PADS)
+                .find(|&slot| poller.source.pad(slot).is_some())
+                .and_then(|slot| poller.source.battery_state(slot))
+                .unwrap_or(BatteryState::WIRED)
+        } else {
+            poller
+                .source
+                .battery_state(device.index)
+                .unwrap_or(BatteryState::WIRED)
+        }
+    };
+    // SAFETY: checked non-null; the title passes room for `GameInputBatteryState`.
+    unsafe { out.write(state) };
+}
+
+extern "system" fn create_force_feedback_effect(
+    this: *const Device,
+    motor_index: u32,
+    params: *const c_void,
+    effect: *mut *mut c_void,
+) -> HRESULT {
+    let fail_effect = |hr: HRESULT| -> HRESULT {
+        if !effect.is_null() {
+            // SAFETY: checked non-null.
+            unsafe { effect.write(std::ptr::null_mut()) };
+        }
+        hr
+    };
+    if params.is_null() || effect.is_null() {
+        return fail_effect(E_INVALIDARG);
+    }
+    // SAFETY: one of our devices.
+    let device = unsafe { &*this };
+    if !device_is_pad(device) {
+        return fail_effect(E_NOTIMPL);
+    }
+    let mut poller = lock(&device.hub().poller);
+    if device.hub().one_pad {
+        let Some(slot) = (0..PADS).find(|&s| poller.source.pad(s).is_some()) else {
+            return fail_effect(E_NOTIMPL);
+        };
+        poller
+            .source
+            .create_force_feedback_effect(slot, motor_index, params, effect)
+    } else {
+        poller
+            .source
+            .create_force_feedback_effect(device.index, motor_index, params, effect)
+    }
+}
+
+extern "system" fn is_force_feedback_motor_powered_on(
+    this: *const Device,
+    motor_index: u32,
+) -> bool {
+    // SAFETY: one of our devices.
+    let device = unsafe { &*this };
+    if !device_is_pad(device) {
+        return false;
+    }
+    let mut poller = lock(&device.hub().poller);
+    if device.hub().one_pad {
+        (0..PADS).any(|slot| {
+            poller.source.pad(slot).is_some()
+                && poller
+                    .source
+                    .is_force_feedback_motor_powered_on(slot, motor_index)
+        })
+    } else {
+        poller
+            .source
+            .is_force_feedback_motor_powered_on(device.index, motor_index)
+    }
+}
+
+extern "system" fn set_force_feedback_motor_gain(
+    this: *const Device,
+    motor_index: u32,
+    master_gain: f32,
+) {
+    // SAFETY: one of our devices.
+    let device = unsafe { &*this };
+    if !device_is_pad(device) {
+        return;
+    }
+    let gain = clamp_motor(master_gain);
+    let mut poller = lock(&device.hub().poller);
+    if device.hub().one_pad {
+        for slot in 0..PADS {
+            if poller.source.pad(slot).is_some() {
+                poller
+                    .source
+                    .set_force_feedback_motor_gain(slot, motor_index, gain);
+            }
+        }
+    } else {
+        poller
+            .source
+            .set_force_feedback_motor_gain(device.index, motor_index, gain);
+    }
+}
+
+extern "system" fn set_haptic_motor_state(
+    this: *const Device,
+    motor_index: u32,
+    params: *const HapticFeedbackParams,
+) -> HRESULT {
+    // SAFETY: one of our devices.
+    let device = unsafe { &*this };
+    if !device_is_pad(device) {
+        return E_NOTIMPL;
+    }
+    let sanitized = if params.is_null() {
+        None
+    } else {
+        // SAFETY: checked non-null; the title passes `GameInputHapticFeedbackParams`.
+        let mut p = unsafe { *params };
+        p.intensity = clamp_motor(p.intensity);
+        Some(p)
+    };
+    let mut poller = lock(&device.hub().poller);
+    if device.hub().one_pad {
+        let mut any_pad = false;
+        let mut last_err = S_OK;
+        let mut any_ok = false;
+        for slot in 0..PADS {
+            if poller.source.pad(slot).is_some() {
+                any_pad = true;
+                let hr = poller
+                    .source
+                    .set_haptic_motor_state(slot, motor_index, sanitized);
+                if hr == S_OK {
+                    any_ok = true;
+                } else {
+                    last_err = hr;
+                }
+            }
+        }
+        if !any_pad || any_ok { S_OK } else { last_err }
+    } else {
+        poller
+            .source
+            .set_haptic_motor_state(device.index, motor_index, sanitized)
+    }
+}
+
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1163,23 +1584,28 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let raw = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
-    let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
-    let mut source = lock(&device.hub().source);
+    let motors = [
+        clamp_motor(raw[0]),
+        clamp_motor(raw[1]),
+        clamp_motor(raw[2]),
+        clamp_motor(raw[3]),
+    ];
+    let mut poller = lock(&device.hub().poller);
     if one_pad {
         // The one pad is every host pad.
         for slot in 0..PADS {
-            if source.pad(slot).is_some() {
-                source.rumble(slot, speed(low), speed(high));
+            if poller.source.pad(slot).is_some() {
+                poller.source.rumble(slot, motors);
             }
         }
     } else {
-        source.rumble(device.index, speed(low), speed(high));
+        poller.source.rumble(device.index, motors);
     }
 }
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
@@ -1191,27 +1617,27 @@ extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
 }
 
 static DEVICE: Table<21> = Table([
-    no_interface as *const (),        // 0x00
-    add_ref as *const (),             // 0x08 AddRef
-    add_ref as *const (),             // 0x10 Release
-    device_info as *const (),         // 0x18
-    device_status as *const (),       // 0x20
-    unsupported::<0x28> as *const (), // battery
-    unsupported::<0x30> as *const (), // force feedback
-    unsupported::<0x38> as *const (), //
-    unsupported::<0x40> as *const (), //
-    unsupported::<0x48> as *const (), // haptics
-    set_rumble as *const (),          // 0x50
-    unsupported::<0x58> as *const (), // input synchronization
-    unsupported::<0x60> as *const (), //
-    unsupported::<0x68> as *const (), // power off
-    unsupported::<0x70> as *const (), // raw device access
-    unsupported::<0x78> as *const (), //
-    unsupported::<0x80> as *const (), //
-    unsupported::<0x88> as *const (), //
-    unsupported::<0x90> as *const (), //
-    unsupported::<0x98> as *const (), //
-    unsupported::<0xa0> as *const (), //
+    no_interface as *const (),                       // 0x00
+    add_ref as *const (),                            // 0x08 AddRef
+    add_ref as *const (),                            // 0x10 Release
+    device_info as *const (),                        // 0x18
+    device_status as *const (),                      // 0x20
+    get_battery_state as *const (),                  // 0x28 GetBatteryState
+    create_force_feedback_effect as *const (),       // 0x30 CreateForceFeedbackEffect
+    is_force_feedback_motor_powered_on as *const (), // 0x38 IsForceFeedbackMotorPoweredOn
+    set_force_feedback_motor_gain as *const (),      // 0x40 SetForceFeedbackMotorGain
+    set_haptic_motor_state as *const (),             // 0x48 SetHapticMotorState
+    set_rumble as *const (),                         // 0x50 SetRumbleState
+    unsupported::<0x58> as *const (),                // input synchronization
+    unsupported::<0x60> as *const (),                //
+    unsupported::<0x68> as *const (),                // power off
+    unsupported::<0x70> as *const (),                // raw device access
+    unsupported::<0x78> as *const (),                //
+    unsupported::<0x80> as *const (),                //
+    unsupported::<0x88> as *const (),                //
+    unsupported::<0x90> as *const (),                //
+    unsupported::<0x98> as *const (),                //
+    unsupported::<0xa0> as *const (),                //
 ]);
 
 fn reading<'a>(this: *const Reading) -> &'a Reading {
@@ -1232,9 +1658,9 @@ extern "system" fn reading_release(this: *const Reading) -> u32 {
 extern "system" fn input_kind(this: *const Reading) -> u32 {
     reading(this).kind()
 }
-extern "system" fn sequence_number(this: *const Reading, kind: u32) -> u64 {
+extern "system" fn sequence_number(this: *const Reading, input_kind: u32) -> u64 {
     let reading = reading(this);
-    if reading.kind() & kind != 0 {
+    if reading.kind() & input_kind != 0 {
         reading.sequence
     } else {
         0
@@ -1252,7 +1678,7 @@ extern "system" fn reading_device(this: *const Reading, out: *mut *const Device)
 extern "system" fn key_count(this: *const Reading) -> u32 {
     match &reading(this).value {
         Value::Keys(keys) => keys.len() as u32,
-        Value::Pad(_) => 0,
+        Value::Pad(_) | Value::Mouse(_) => 0,
     }
 }
 extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyState) -> u32 {
@@ -1266,6 +1692,16 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
     // SAFETY: the title passes room for `count` keys.
     unsafe { std::ptr::copy_nonoverlapping(keys.as_ptr(), out, n) };
     n as u32
+}
+extern "system" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bool {
+    match &reading(this).value {
+        Value::Mouse(state) if !out.is_null() => {
+            // SAFETY: checked non-null.
+            unsafe { out.write(*state) };
+            true
+        }
+        _ => false,
+    }
 }
 extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
     match &reading(this).value {
@@ -1299,7 +1735,7 @@ static READING: Table<25> = Table([
     nothing as *const (),           // 0x68
     key_count as *const (),         // 0x70
     key_state as *const (),         // 0x78
-    nothing as *const (),           // 0x80 mouse
+    mouse_state as *const (),       // 0x80 mouse
     nothing as *const (),           // 0x88 touch
     nothing as *const (),           // 0x90
     nothing as *const (),           // 0x98 motion
@@ -1322,38 +1758,55 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-#[cfg(windows)]
-mod mouse_window;
-#[cfg(windows)]
-pub(super) use mouse_window::window_message;
-
-/// Host input: XInput pads, the keyboard while our process has focus.
+/// Host input: native PC `GameInput.dll` when available, else XInput + Win32.
 #[cfg(windows)]
 mod host {
+    use std::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetKeyboardState, HKL,
+        MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, ToUnicodeEx, VK_CAPITAL, VK_CONTROL, VK_LBUTTON,
+        VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MBUTTON, VK_MENU, VK_NUMLOCK, VK_RBUTTON,
+        VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
-        XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
-        XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
-        XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_THUMB,
-        XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_RIGHT_THUMB, XINPUT_GAMEPAD_START,
-        XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION, XInputGetState,
-        XInputSetState,
+        BATTERY_DEVTYPE_GAMEPAD, BATTERY_LEVEL_EMPTY, BATTERY_LEVEL_FULL, BATTERY_LEVEL_LOW,
+        BATTERY_LEVEL_MEDIUM, BATTERY_TYPE_ALKALINE, BATTERY_TYPE_NIMH, BATTERY_TYPE_WIRED,
+        XINPUT_BATTERY_INFORMATION, XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B,
+        XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT,
+        XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER,
+        XINPUT_GAMEPAD_LEFT_THUMB, XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_RIGHT_THUMB,
+        XINPUT_GAMEPAD_START, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION,
+        XInputGetBatteryInformation, XInputGetState, XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
-        SetCursorPos,
+        GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
     };
 
     use super::*;
 
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
+
+    /// Whether the native PC `GameInput.dll` backend is enabled (default true;
+    /// set `VICTORY_GAMEINPUT_NATIVE=0` to force XInput + Win32 fallback).
+    pub(super) fn native_enabled() -> bool {
+        std::env::var_os("VICTORY_GAMEINPUT_NATIVE").is_none_or(|v| v != "0")
+    }
+
+    pub(super) fn create_source(use_native: bool) -> Box<dyn Source> {
+        if use_native && let Some(native) = NativeGameInput::try_new() {
+            return Box::new(native);
+        }
+        Box::new(Host::default())
+    }
 
     const BUTTONS: [(u16, u32); 14] = [
         (XINPUT_GAMEPAD_START, MENU),
@@ -1389,17 +1842,733 @@ mod host {
         }
     }
 
+    /// Translates a virtual key + scan code into `(code_point, is_dead_key)`
+    /// without mutating OS dead-key state (`uFlags = 0x4`, Windows 10 1607+).
+    pub(super) fn translate_key(
+        vk: u8,
+        scan_code: u32,
+        key_state: &[u8; 256],
+        hkl: HKL,
+    ) -> (u32, bool) {
+        let mut buf = [0u16; 8];
+        // SAFETY: valid 256-byte key state and output buffer.
+        let ret = unsafe {
+            ToUnicodeEx(
+                u32::from(vk),
+                scan_code & 0xFF,
+                key_state.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as i32,
+                0x4,
+                hkl,
+            )
+        };
+        if ret == -1 {
+            let cp = char::decode_utf16(buf.iter().take_while(|&&u| u != 0).copied())
+                .next()
+                .and_then(Result::ok)
+                .map_or(0, u32::from);
+            (cp, true)
+        } else if ret > 0 {
+            let len = (ret as usize).min(buf.len());
+            let cp = char::decode_utf16(buf[..len].iter().copied())
+                .next()
+                .and_then(Result::ok)
+                .map_or(0, u32::from);
+            (cp, false)
+        } else {
+            (0, false)
+        }
+    }
+
+    fn build_keyboard_state(held_vks: &[u8]) -> [u8; 256] {
+        let mut state = [0u8; 256];
+        // SAFETY: 256-byte output buffer; poll threads have no message queue
+        // so we overlay held keys and global toggle bits below.
+        unsafe {
+            let _ = GetKeyboardState(state.as_mut_ptr());
+            if GetKeyState(i32::from(VK_CAPITAL)) & 1 != 0 {
+                state[usize::from(VK_CAPITAL)] |= 0x01;
+            }
+            if GetKeyState(i32::from(VK_NUMLOCK)) & 1 != 0 {
+                state[usize::from(VK_NUMLOCK)] |= 0x01;
+            }
+        }
+        for &vk in held_vks {
+            state[usize::from(vk)] |= 0x80;
+            match u16::from(vk) {
+                VK_LSHIFT | VK_RSHIFT => state[usize::from(VK_SHIFT)] |= 0x80,
+                VK_LCONTROL | VK_RCONTROL => state[usize::from(VK_CONTROL)] |= 0x80,
+                VK_LMENU | VK_RMENU => state[usize::from(VK_MENU)] |= 0x80,
+                _ => {}
+            }
+        }
+        state
+    }
+
+    fn push_win32_keys(vks: &[u8], fg_tid: Option<u32>, out: &mut Vec<KeyState>) {
+        if vks.is_empty() {
+            return;
+        }
+        let kbd_state = build_keyboard_state(vks);
+        // SAFETY: valid thread id or 0 for current thread.
+        let hkl = unsafe { GetKeyboardLayout(fg_tid.unwrap_or(0)) };
+        for &vk in vks {
+            // SAFETY: plain query.
+            let scan_code = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+            let (code_point, dead_key) = translate_key(vk, scan_code, &kbd_state, hkl);
+            out.push(KeyState {
+                scan_code,
+                code_point,
+                virtual_key: vk,
+                dead_key,
+            });
+        }
+    }
+
+    fn apply_scripted_buttons(pad: &mut PadState, buf: &mut Vec<u8>) {
+        scripted_into(buf);
+        if !buf.is_empty() {
+            *pad = super::merged(*pad, super::fallback_vks(buf));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Native PC `GameInput.dll` COM backend (System32, SDK 10.0.26100.0 ABI)
+    // -------------------------------------------------------------------------
+
+    type NativeGameInputCreate = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
+    type NativeDeviceCallback =
+        unsafe extern "system" fn(u64, *mut c_void, *mut c_void, u64, u32, u32);
+
+    /// Raw `GameInputKeyState` using `u8` for C `bool` to avoid invalid-bool UB.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct RawKeyState {
+        scan_code: u32,
+        code_point: u32,
+        virtual_key: u8,
+        dead_key: u8,
+        _pad: [u8; 2],
+    }
+
+    const _: () = assert!(size_of::<RawKeyState>() == size_of::<KeyState>());
+
+    /// RAII guard for native COM pointers returned by `GameInput.dll`.
+    struct ComPtr(*mut c_void);
+
+    impl ComPtr {
+        fn as_ptr(&self) -> *mut c_void {
+            self.0
+        }
+    }
+
+    impl Drop for ComPtr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: owned COM reference.
+                unsafe { com_release(self.0) };
+            }
+        }
+    }
+
+    unsafe fn vtable_fn<F: Copy>(obj: *mut c_void, slot: usize) -> F {
+        // SAFETY: COM object begins with a vtable pointer containing `slot`.
+        let vtable = unsafe { *(obj as *const *const *const ()) };
+        let f = unsafe { *vtable.add(slot) };
+        unsafe { std::mem::transmute_copy(&f) }
+    }
+
+    unsafe fn com_add_ref(obj: *mut c_void) -> u32 {
+        let f: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { vtable_fn(obj, 1) };
+        unsafe { f(obj) }
+    }
+
+    unsafe fn com_release(obj: *mut c_void) -> u32 {
+        let f: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { vtable_fn(obj, 2) };
+        unsafe { f(obj) }
+    }
+
+    unsafe fn gi_get_current_reading(
+        gi: *mut c_void,
+        input_kind: u32,
+        device: *mut c_void,
+    ) -> Result<ComPtr, HRESULT> {
+        type Fn = unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> HRESULT;
+        let f: Fn = unsafe { vtable_fn(gi, 4) };
+        let mut reading = std::ptr::null_mut();
+        let hr = unsafe { f(gi, input_kind, device, &mut reading) };
+        if hr == S_OK && !reading.is_null() {
+            Ok(ComPtr(reading))
+        } else {
+            Err(hr)
+        }
+    }
+
+    unsafe fn gi_register_device_callback(
+        gi: *mut c_void,
+        input_kind: u32,
+        status_filter: u32,
+        enumeration_kind: u32,
+        context: *mut c_void,
+        callback: NativeDeviceCallback,
+    ) -> Result<u64, HRESULT> {
+        type Fn = unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            u32,
+            u32,
+            u32,
+            *mut c_void,
+            NativeDeviceCallback,
+            *mut u64,
+        ) -> HRESULT;
+        let f: Fn = unsafe { vtable_fn(gi, 9) };
+        let mut token = 0u64;
+        let hr = unsafe {
+            f(
+                gi,
+                std::ptr::null_mut(),
+                input_kind,
+                status_filter,
+                enumeration_kind,
+                context,
+                callback,
+                &mut token,
+            )
+        };
+        if hr == S_OK { Ok(token) } else { Err(hr) }
+    }
+
+    unsafe fn gi_unregister_callback(gi: *mut c_void, token: u64, timeout_us: u64) -> bool {
+        type Fn = unsafe extern "system" fn(*mut c_void, u64, u64) -> bool;
+        let f: Fn = unsafe { vtable_fn(gi, 13) };
+        unsafe { f(gi, token, timeout_us) }
+    }
+
+    unsafe fn reading_get_key_count(reading: *mut c_void) -> u32 {
+        type Fn = unsafe extern "system" fn(*mut c_void) -> u32;
+        let f: Fn = unsafe { vtable_fn(reading, 14) };
+        unsafe { f(reading) }
+    }
+
+    unsafe fn reading_get_key_state(
+        reading: *mut c_void,
+        count: u32,
+        out: *mut RawKeyState,
+    ) -> u32 {
+        type Fn = unsafe extern "system" fn(*mut c_void, u32, *mut RawKeyState) -> u32;
+        let f: Fn = unsafe { vtable_fn(reading, 15) };
+        unsafe { f(reading, count, out) }
+    }
+
+    unsafe fn reading_get_mouse_state(reading: *mut c_void, out: *mut MouseState) -> bool {
+        type Fn = unsafe extern "system" fn(*mut c_void, *mut MouseState) -> bool;
+        let f: Fn = unsafe { vtable_fn(reading, 16) };
+        unsafe { f(reading, out) }
+    }
+
+    unsafe fn reading_get_gamepad_state(reading: *mut c_void, out: *mut PadState) -> bool {
+        type Fn = unsafe extern "system" fn(*mut c_void, *mut PadState) -> bool;
+        let f: Fn = unsafe { vtable_fn(reading, 22) };
+        unsafe { f(reading, out) }
+    }
+
+    unsafe fn device_get_status(device: *mut c_void) -> u32 {
+        type Fn = unsafe extern "system" fn(*mut c_void) -> u32;
+        let f: Fn = unsafe { vtable_fn(device, 4) };
+        unsafe { f(device) }
+    }
+
+    unsafe fn device_get_battery_state(device: *mut c_void, out: *mut BatteryState) {
+        type Fn = unsafe extern "system" fn(*mut c_void, *mut BatteryState);
+        let f: Fn = unsafe { vtable_fn(device, 5) };
+        unsafe { f(device, out) };
+    }
+
+    unsafe fn device_create_force_feedback_effect(
+        device: *mut c_void,
+        motor_index: u32,
+        params: *const c_void,
+        effect: *mut *mut c_void,
+    ) -> HRESULT {
+        type Fn = unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> HRESULT;
+        let f: Fn = unsafe { vtable_fn(device, 6) };
+        unsafe { f(device, motor_index, params, effect) }
+    }
+
+    unsafe fn device_is_force_feedback_motor_powered_on(
+        device: *mut c_void,
+        motor_index: u32,
+    ) -> bool {
+        type Fn = unsafe extern "system" fn(*mut c_void, u32) -> bool;
+        let f: Fn = unsafe { vtable_fn(device, 7) };
+        unsafe { f(device, motor_index) }
+    }
+
+    unsafe fn device_set_force_feedback_motor_gain(
+        device: *mut c_void,
+        motor_index: u32,
+        master_gain: f32,
+    ) {
+        type Fn = unsafe extern "system" fn(*mut c_void, u32, f32);
+        let f: Fn = unsafe { vtable_fn(device, 8) };
+        unsafe { f(device, motor_index, master_gain) };
+    }
+
+    unsafe fn device_set_haptic_motor_state(
+        device: *mut c_void,
+        motor_index: u32,
+        params: *const HapticFeedbackParams,
+    ) -> HRESULT {
+        type Fn = unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *const HapticFeedbackParams,
+        ) -> HRESULT;
+        let f: Fn = unsafe { vtable_fn(device, 9) };
+        unsafe { f(device, motor_index, params) }
+    }
+
+    unsafe fn device_set_rumble(device: *mut c_void, params: *const [f32; 4]) {
+        type Fn = unsafe extern "system" fn(*mut c_void, *const [f32; 4]);
+        let f: Fn = unsafe { vtable_fn(device, 10) };
+        unsafe { f(device, params) };
+    }
+
+    fn load_native_gameinput_create() -> Option<NativeGameInputCreate> {
+        static FN: OnceLock<Option<NativeGameInputCreate>> = OnceLock::new();
+        *FN.get_or_init(|| {
+            // Load strictly from System32 so we never resolve a local shim DLL.
+            let name: Vec<u16> = "GameInput.dll\0".encode_utf16().collect();
+            // SAFETY: null-terminated UTF-16 DLL name; handle stays loaded for process lifetime.
+            let hmod = unsafe {
+                LoadLibraryExW(
+                    name.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
+            if hmod.is_null() {
+                tracing::debug!("System32 GameInput.dll not available; using XInput fallback");
+                return None;
+            }
+            // SAFETY: valid module handle and null-terminated ASCII export name.
+            let proc = unsafe { GetProcAddress(hmod, c"GameInputCreate".as_ptr().cast()) }?;
+            // SAFETY: GameInputCreate export signature matches `NativeGameInputCreate`.
+            Some(unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, NativeGameInputCreate>(
+                    proc,
+                )
+            })
+        })
+    }
+
+    struct NativePadSlot {
+        device: *mut c_void,
+        last_state: PadState,
+    }
+
+    struct NativePads {
+        slots: Mutex<[Option<NativePadSlot>; PADS]>,
+    }
+
+    unsafe extern "system" fn on_native_pad_device(
+        _token: u64,
+        context: *mut c_void,
+        device: *mut c_void,
+        _timestamp: u64,
+        current_status: u32,
+        _previous_status: u32,
+    ) {
+        if context.is_null() || device.is_null() {
+            return;
+        }
+        // SAFETY: `context` points to `NativePads`, kept alive until after
+        // `UnregisterCallback` returns in `NativeGameInput::drop`.
+        let pads = unsafe { &*(context as *const NativePads) };
+        let mut slots = lock(&pads.slots);
+        let connected = current_status & 0x1 != 0;
+        if connected {
+            if slots
+                .iter()
+                .any(|s| s.as_ref().is_some_and(|p| p.device == device))
+            {
+                return;
+            }
+            if let Some(empty) = slots.iter_mut().find(|s| s.is_none()) {
+                // SAFETY: `device` is a valid `IGameInputDevice` for the duration of this callback.
+                unsafe { com_add_ref(device) };
+                *empty = Some(NativePadSlot {
+                    device,
+                    last_state: PadState::default(),
+                });
+            }
+        } else if let Some(slot) = slots
+            .iter_mut()
+            .find(|s| s.as_ref().is_some_and(|p| p.device == device))
+            && let Some(removed) = slot.take()
+        {
+            // SAFETY: releasing the ref added on connect.
+            unsafe { com_release(removed.device) };
+        }
+    }
+
+    pub(super) struct NativeGameInput {
+        gi: ComPtr,
+        cb_token: u64,
+        /// Heap-allocated context for `on_native_pad_device`; freed in `Drop`
+        /// only after `UnregisterCallback` completes.
+        pads: *mut NativePads,
+        last_mouse: MouseState,
+        vk_buf: Vec<u8>,
+        haptic_rumble: [[f32; 4]; PADS],
+    }
+
+    // SAFETY: `IGameInput` and `IGameInputDevice` are free-threaded COM objects,
+    // and `NativeGameInput` is accessed through `Hub`'s `poller` mutex.
+    unsafe impl Send for NativeGameInput {}
+
+    impl NativeGameInput {
+        pub(super) fn try_new() -> Option<NativeGameInput> {
+            let create = load_native_gameinput_create()?;
+            let mut raw = std::ptr::null_mut();
+            // SAFETY: valid out-pointer to receive `IGameInput*`.
+            let hr = unsafe { create(&mut raw) };
+            if hr != S_OK || raw.is_null() {
+                tracing::warn!(
+                    hr = format_args!("{hr:#010x}"),
+                    "native GameInputCreate failed; falling back to XInput"
+                );
+                return None;
+            }
+            let gi = ComPtr(raw);
+            let pads = Box::into_raw(Box::new(NativePads {
+                slots: Mutex::new(Default::default()),
+            }));
+            // Blocking enumeration (2) populates already-connected pads synchronously.
+            // SAFETY: `gi` is valid and `pads` remains valid until after `UnregisterCallback`.
+            let cb_token = match unsafe {
+                gi_register_device_callback(
+                    gi.as_ptr(),
+                    GAMEPAD_KIND,
+                    0x1, // GameInputDeviceConnected
+                    2,   // GameInputBlockingEnumeration
+                    pads.cast(),
+                    on_native_pad_device,
+                )
+            } {
+                Ok(tok) => tok,
+                Err(hr) => {
+                    tracing::warn!(
+                        hr = format_args!("{hr:#010x}"),
+                        "native GameInput RegisterDeviceCallback failed; falling back to XInput"
+                    );
+                    // SAFETY: registration failed, no callback can run.
+                    drop(unsafe { Box::from_raw(pads) });
+                    return None;
+                }
+            };
+            tracing::info!("native PC GameInput.dll backend active (4-motor impulse triggers)");
+            Some(NativeGameInput {
+                gi,
+                cb_token,
+                pads,
+                last_mouse: MouseState::default(),
+                vk_buf: Vec::new(),
+                haptic_rumble: [[0.0; 4]; PADS],
+            })
+        }
+
+        fn pads(&self) -> &NativePads {
+            // SAFETY: allocated in `try_new` and freed only in `Drop`.
+            unsafe { &*self.pads }
+        }
+
+        fn clone_device_ref(&self, slot: usize) -> Option<ComPtr> {
+            let slots = lock(&self.pads().slots);
+            let entry = slots.get(slot)?.as_ref()?;
+            // SAFETY: `entry.device` is live while `slots` is held.
+            unsafe { com_add_ref(entry.device) };
+            Some(ComPtr(entry.device))
+        }
+    }
+
+    impl Drop for NativeGameInput {
+        fn drop(&mut self) {
+            let unregistered = if self.cb_token != 0 {
+                // Wait for any in-flight device callback before releasing devices/context.
+                // SAFETY: `self.gi` and `self.cb_token` are valid.
+                unsafe { gi_unregister_callback(self.gi.as_ptr(), self.cb_token, 5_000_000) }
+            } else {
+                true
+            };
+            if !unregistered {
+                // Keep `self.pads` leaked if the callback did not drain in time so an
+                // in-flight callback can never dereference freed memory.
+                tracing::warn!("GameInput: device callback did not finish unregistering before drop");
+                return;
+            }
+            // SAFETY: callback is unregistered, so no concurrent access to `self.pads`.
+            let pads = unsafe { Box::from_raw(self.pads) };
+            let mut slots = lock(&pads.slots);
+            for slot in slots.iter_mut() {
+                if let Some(removed) = slot.take() {
+                    // SAFETY: releasing the ref added in `on_native_pad_device`.
+                    unsafe { com_release(removed.device) };
+                }
+            }
+        }
+    }
+
+    impl Source for NativeGameInput {
+        fn rumble_motors(&self) -> u32 {
+            RUMBLE_MOTORS_ALL
+        }
+
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            let (device, last_state) = {
+                let slots = lock(&self.pads().slots);
+                let entry = slots[slot].as_ref()?;
+                // AddRef under lock, then drop lock before calling into GameInput.dll
+                // to avoid AB-BA deadlock with `on_native_pad_device`.
+                // SAFETY: `entry.device` is live while `slots` is held.
+                unsafe { com_add_ref(entry.device) };
+                (entry.device, entry.last_state)
+            };
+            // SAFETY: we own a COM ref to `device` and `self.gi` is live.
+            let reading_res = unsafe { gi_get_current_reading(self.gi.as_ptr(), GAMEPAD_KIND, device) };
+            let mut updated_state = None;
+            let mut pad = match reading_res {
+                Ok(reading) => {
+                    let mut state = PadState::default();
+                    if unsafe { reading_get_gamepad_state(reading.as_ptr(), &mut state) } {
+                        updated_state = Some(state);
+                        state
+                    } else {
+                        last_state
+                    }
+                }
+                Err(READING_NOT_FOUND) => {
+                    if unsafe { device_get_status(device) } & 0x1 != 0 {
+                        last_state
+                    } else {
+                        // SAFETY: releasing our temporary COM ref.
+                        unsafe { com_release(device) };
+                        return None;
+                    }
+                }
+                Err(_) => {
+                    // SAFETY: releasing our temporary COM ref.
+                    unsafe { com_release(device) };
+                    return None;
+                }
+            };
+            if let Some(state) = updated_state {
+                let mut slots = lock(&self.pads().slots);
+                if let Some(entry) = slots[slot].as_mut()
+                    && entry.device == device
+                {
+                    entry.last_state = state;
+                }
+            }
+            // SAFETY: releasing our temporary COM ref.
+            unsafe { com_release(device) };
+            if slot == 0 {
+                apply_scripted_buttons(&mut pad, &mut self.vk_buf);
+            }
+            Some(pad)
+        }
+
+        fn keys(&mut self, out: &mut Vec<KeyState>) {
+            out.clear();
+            let fg_tid = foreground_thread();
+            if fg_tid.is_some()
+                && let Ok(reading) = unsafe {
+                    gi_get_current_reading(self.gi.as_ptr(), KEYBOARD_KIND, std::ptr::null_mut())
+                }
+            {
+                let count = unsafe { reading_get_key_count(reading.as_ptr()) } as usize;
+                if count > 0 {
+                    let mut raw = [RawKeyState::default(); 64];
+                    let cap = count.min(raw.len());
+                    let n = unsafe {
+                        reading_get_key_state(reading.as_ptr(), cap as u32, raw.as_mut_ptr())
+                    } as usize;
+                    for k in &raw[..n.min(cap)] {
+                        out.push(KeyState {
+                            scan_code: k.scan_code,
+                            code_point: k.code_point,
+                            virtual_key: k.virtual_key,
+                            dead_key: k.dead_key != 0,
+                        });
+                    }
+                }
+            }
+            scripted_into(&mut self.vk_buf);
+            if !self.vk_buf.is_empty() {
+                self.vk_buf
+                    .retain(|vk| !out.iter().any(|k| k.virtual_key == *vk));
+                push_win32_keys(&self.vk_buf, fg_tid, out);
+            }
+        }
+
+        fn mouse(&mut self) -> Option<MouseState> {
+            if foreground_thread().is_some() {
+                if let Ok(reading) = unsafe {
+                    gi_get_current_reading(self.gi.as_ptr(), MOUSE_KIND, std::ptr::null_mut())
+                } {
+                    let mut state = MouseState::default();
+                    if unsafe { reading_get_mouse_state(reading.as_ptr(), &mut state) } {
+                        self.last_mouse = state;
+                    }
+                }
+            } else {
+                self.last_mouse.buttons = 0;
+            }
+            Some(self.last_mouse)
+        }
+
+        fn rumble(&mut self, slot: usize, motors: [f32; 4]) {
+            let Some(device) = self.clone_device_ref(slot) else {
+                return;
+            };
+            let params = if motors == [0.0; 4] {
+                std::ptr::null()
+            } else {
+                &motors as *const [f32; 4]
+            };
+            // SAFETY: `device` is an owned COM ref; `params` is null or valid 4 floats.
+            unsafe { device_set_rumble(device.as_ptr(), params) };
+        }
+
+        fn battery_state(&mut self, slot: usize) -> Option<BatteryState> {
+            let device = self.clone_device_ref(slot)?;
+            let mut state = BatteryState::UNKNOWN;
+            // SAFETY: `device` is an owned COM ref; `state` is valid writable storage.
+            unsafe { device_get_battery_state(device.as_ptr(), &mut state) };
+            Some(state)
+        }
+
+        fn create_force_feedback_effect(
+            &mut self,
+            slot: usize,
+            motor_index: u32,
+            params: *const c_void,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            let Some(device) = self.clone_device_ref(slot) else {
+                if !out.is_null() {
+                    // SAFETY: checked non-null.
+                    unsafe { out.write(std::ptr::null_mut()) };
+                }
+                return DEVICE_DISCONNECTED;
+            };
+            // SAFETY: `device` is an owned COM ref; `params` and `out` validated by caller.
+            unsafe { device_create_force_feedback_effect(device.as_ptr(), motor_index, params, out) }
+        }
+
+        fn is_force_feedback_motor_powered_on(&mut self, slot: usize, motor_index: u32) -> bool {
+            let Some(device) = self.clone_device_ref(slot) else {
+                return false;
+            };
+            // SAFETY: `device` is an owned COM ref.
+            unsafe { device_is_force_feedback_motor_powered_on(device.as_ptr(), motor_index) }
+        }
+
+        fn set_force_feedback_motor_gain(
+            &mut self,
+            slot: usize,
+            motor_index: u32,
+            master_gain: f32,
+        ) {
+            let Some(device) = self.clone_device_ref(slot) else {
+                return;
+            };
+            // SAFETY: `device` is an owned COM ref.
+            unsafe { device_set_force_feedback_motor_gain(device.as_ptr(), motor_index, master_gain) };
+        }
+
+        fn set_haptic_motor_state(
+            &mut self,
+            slot: usize,
+            motor_index: u32,
+            params: Option<HapticFeedbackParams>,
+        ) -> HRESULT {
+            let Some(device) = self.clone_device_ref(slot) else {
+                return DEVICE_DISCONNECTED;
+            };
+            let ptr = match &params {
+                Some(p) => p as *const HapticFeedbackParams,
+                None => std::ptr::null(),
+            };
+            // SAFETY: `device` is an owned COM ref; `ptr` is null or valid params.
+            let hr = unsafe { device_set_haptic_motor_state(device.as_ptr(), motor_index, ptr) };
+            if hr == S_OK {
+                return S_OK;
+            }
+            // Standard Xbox controllers expose 4 rumble/impulse-trigger motors rather than
+            // HID haptic waveforms; fall back to the corresponding rumble/trigger motor.
+            if (motor_index as usize) < 4 {
+                self.haptic_rumble[slot][motor_index as usize] =
+                    params.map_or(0.0, |p| clamp_motor(p.intensity));
+                let motors = self.haptic_rumble[slot];
+                let r_ptr = if motors == [0.0; 4] {
+                    std::ptr::null()
+                } else {
+                    &motors as *const [f32; 4]
+                };
+                // SAFETY: `device` is an owned COM ref; `r_ptr` is null or valid 4 floats.
+                unsafe { device_set_rumble(device.as_ptr(), r_ptr) };
+                return S_OK;
+            }
+            hr
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // XInput + Win32 keyboard/mouse fallback backend
+    // -------------------------------------------------------------------------
+
+    pub(super) fn convert_xinput_battery(info: &XINPUT_BATTERY_INFORMATION) -> BatteryState {
+        match info.BatteryType {
+            BATTERY_TYPE_WIRED => BatteryState::WIRED,
+            BATTERY_TYPE_ALKALINE | BATTERY_TYPE_NIMH => {
+                let remaining = match info.BatteryLevel {
+                    BATTERY_LEVEL_EMPTY => 0.0,
+                    BATTERY_LEVEL_LOW => 0.25,
+                    BATTERY_LEVEL_MEDIUM => 0.6,
+                    BATTERY_LEVEL_FULL => 1.0,
+                    _ => 0.5,
+                };
+                BatteryState {
+                    charge_rate: 0.0,
+                    max_charge_rate: 0.0,
+                    remaining_capacity: remaining,
+                    full_charge_capacity: 1.0,
+                    status: BATTERY_DISCHARGING,
+                }
+            }
+            _ => BatteryState::UNKNOWN,
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
-        mouse_locked: bool,
-        vehicle: bool,
-        vehicle_key_down: bool,
-        just_locked: bool,
-        toggle_was_down: bool,
-        anchor: (i32, i32),
-        mouse_last_poll: Option<Instant>,
-        mouse_look: MouseLook,
+        last_mouse: MouseState,
+        vk_buf: Vec<u8>,
+        haptic_levels: [[f32; 4]; PADS],
     }
 
     impl Source for Host {
@@ -1414,220 +2583,106 @@ mod host {
                 return None;
             }
             self.empty_until[slot] = None;
-            #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
             if slot == 0 {
-                for vk in scripted() {
-                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
-                        pad.buttons |= button;
-                    }
-                }
+                apply_scripted_buttons(&mut pad, &mut self.vk_buf);
             }
             Some(pad)
         }
 
-        fn keys(&mut self) -> Vec<KeyState> {
-            let mut down = scripted();
-            if focused() {
+        fn keys(&mut self, out: &mut Vec<KeyState>) {
+            out.clear();
+            scripted_into(&mut self.vk_buf);
+            let fg_tid = foreground_thread();
+            if fg_tid.is_some() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
-                down.extend(held);
-            }
-            down.into_iter()
-                .map(|vk| KeyState {
+                for vk in 0x08..=0xFE_u8 {
+                    if (0x10..=0x12).contains(&vk) || self.vk_buf.contains(&vk) {
+                        continue;
+                    }
                     // SAFETY: plain query.
-                    scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-                    virtual_key: vk,
-                    // shortcut: no characters (code point 0);
-                    // the title reads scan codes and virtual keys only.
-                    ..Default::default()
-                })
-                .collect()
+                    if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                        self.vk_buf.push(vk);
+                    }
+                }
+            }
+            if !self.vk_buf.is_empty() {
+                push_win32_keys(&self.vk_buf, fg_tid, out);
+            }
         }
 
-        fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+        fn mouse(&mut self) -> Option<MouseState> {
+            if foreground_thread().is_some() {
+                const MOUSE_BUTTONS: [(i32, u32); 5] = [
+                    (VK_LBUTTON as i32, MOUSE_LEFT),
+                    (VK_RBUTTON as i32, MOUSE_RIGHT),
+                    (VK_MBUTTON as i32, MOUSE_MIDDLE),
+                    (VK_XBUTTON1 as i32, MOUSE_BUTTON4),
+                    (VK_XBUTTON2 as i32, MOUSE_BUTTON5),
+                ];
+                let mut buttons = 0;
+                for (vk, bit) in MOUSE_BUTTONS {
+                    // SAFETY: plain query.
+                    if unsafe { GetAsyncKeyState(vk) } < 0 {
+                        buttons |= bit;
+                    }
+                }
+                let mut pt = POINT::default();
+                // SAFETY: valid output pointer.
+                if unsafe { GetCursorPos(&mut pt) } != 0 {
+                    self.last_mouse.position_x = i64::from(pt.x);
+                    self.last_mouse.position_y = i64::from(pt.y);
+                }
+                self.last_mouse.buttons = buttons;
+            } else {
+                self.last_mouse.buttons = 0;
+            }
+            Some(self.last_mouse)
+        }
+
+        fn rumble(&mut self, slot: usize, motors: [f32; 4]) {
+            let speed = |level: f32| (clamp_motor(level) * f32::from(u16::MAX)) as u16;
             let speeds = XINPUT_VIBRATION {
-                wLeftMotorSpeed: low,
-                wRightMotorSpeed: high,
+                wLeftMotorSpeed: speed(motors[0]),
+                wRightMotorSpeed: speed(motors[1]),
             };
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
         }
 
-        fn mouse_pad(&mut self) -> PadState {
-            if !gta_kbm() {
-                return PadState::default();
-            }
-            let Some(hwnd) = foreground_window() else {
-                mouse_window::capture(None);
-                self.vehicle_key_down = false;
-                if self.mouse_locked {
-                    self.mouse_locked = false;
-                    tracing::info!("mouse look unlocked (focus lost)");
-                }
-                self.mouse_look.reset();
-                self.mouse_last_poll = None;
-                self.toggle_was_down = false;
-                return PadState::default();
-            };
-
-            let key_down = |vk: i32| {
-                // SAFETY: plain async key state query.
-                unsafe { GetAsyncKeyState(vk) < 0 }
-            };
-
-            // Toggle mouse-look lock with F2 (0x71) or ` / ~ (0xC0).
-            let toggle_down = key_down(0x71) || key_down(0xC0);
-            if toggle_down && !self.toggle_was_down {
-                self.mouse_locked = !self.mouse_locked;
-                self.just_locked = self.mouse_locked;
-                self.mouse_look.reset();
-                tracing::info!(locked = self.mouse_locked, "mouse look toggled");
-            }
-            self.toggle_was_down = toggle_down;
-
-            // Esc (0x1B) or P opens the pause menu and frees the mouse so the
-            // user is never trapped in mouse-look mode.
-            if self.mouse_locked && (key_down(0x1B) || key_down(i32::from(b'P'))) {
-                self.mouse_locked = false;
-                self.mouse_look.reset();
-                tracing::info!("mouse look unlocked (menu key)");
-            }
-
-            // Optional click-to-lock (`VICTORY_MOUSE_AUTOLOCK=1`): clicking
-            // inside the foreground game window locks mouse look automatically
-            // (Esc/P/F2/` unlocks it again).
-            if !self.mouse_locked
-                && std::env::var_os("VICTORY_MOUSE_AUTOLOCK").is_some_and(|v| v == "1")
-                && key_down(0x01)
-                && !key_down(0x1B)
-                && !key_down(i32::from(b'P'))
+        fn battery_state(&mut self, slot: usize) -> Option<BatteryState> {
+            let mut info = XINPUT_BATTERY_INFORMATION::default();
+            // SAFETY: valid output struct for XInput battery query.
+            if unsafe { XInputGetBatteryInformation(slot as u32, BATTERY_DEVTYPE_GAMEPAD, &mut info) }
+                != 0
             {
-                if let Some((l, t, r, b)) = client_rect_screen(hwnd) {
-                    let mut click_pos = POINT::default();
-                    // SAFETY: valid pointer to initialized POINT.
-                    if unsafe { GetCursorPos(&mut click_pos) } != 0
-                        && (l..r).contains(&click_pos.x)
-                        && (t..b).contains(&click_pos.y)
-                    {
-                        self.mouse_locked = true;
-                        self.just_locked = true;
-                        self.mouse_look.reset();
-                        tracing::info!("mouse look auto-locked on click");
-                    }
-                }
+                return None;
             }
-
-            mouse_window::capture(self.mouse_locked.then_some(hwnd));
-            let vehicle_key = self.mouse_locked && (key_down(i32::from(b'F')) || key_down(0x72));
-            if vehicle_key && !self.vehicle_key_down {
-                self.vehicle = !self.vehicle;
-            }
-            self.vehicle_key_down = vehicle_key;
-
-            let Some((c_left, c_top, c_right, c_bottom)) = client_rect_screen(hwnd) else {
-                self.mouse_look.reset();
-                self.mouse_last_poll = None;
-                return PadState::default();
-            };
-            let mut pos = POINT::default();
-            // SAFETY: valid pointer to our initialized POINT.
-            if unsafe { GetCursorPos(&mut pos) } == 0 {
-                return PadState::default();
-            }
-
-            let now = Instant::now();
-            let dt = self
-                .mouse_last_poll
-                .replace(now)
-                .map_or(POLL, |prev| now.saturating_duration_since(prev));
-
-            let (right_x, right_y) = if self.mouse_locked {
-                let cx = c_left + (c_right - c_left) / 2;
-                let cy = c_top + (c_bottom - c_top) / 2;
-                let (dx, dy) = if self.just_locked {
-                    self.just_locked = false;
-                    // SAFETY: recenters the cursor inside our own foreground window.
-                    unsafe { SetCursorPos(cx, cy) };
-                    let mut settled = POINT { x: cx, y: cy };
-                    // SAFETY: valid pointer to our initialized POINT; read back the
-                    // actual cursor position so fractional DPI scaling never drifts.
-                    unsafe { GetCursorPos(&mut settled) };
-                    self.anchor = (settled.x, settled.y);
-                    (0, 0)
-                } else {
-                    let dx = pos.x - self.anchor.0;
-                    let dy = pos.y - self.anchor.1;
-                    if dx != 0 || dy != 0 {
-                        // SAFETY: recenters the cursor inside our own foreground window.
-                        unsafe { SetCursorPos(cx, cy) };
-                        let mut settled = POINT { x: cx, y: cy };
-                        // SAFETY: valid pointer to our initialized POINT; read back the
-                        // actual cursor position so fractional DPI scaling never drifts.
-                        unsafe { GetCursorPos(&mut settled) };
-                        self.anchor = (settled.x, settled.y);
-                    }
-                    (dx, dy)
-                };
-                let (dx, dy) = mouse_window::motion().unwrap_or((dx, dy));
-                let ads = key_down(0x02);
-                let sens = if ads { mouse_sens() * mouse_ads_mult() } else { mouse_sens() };
-                self.mouse_look.step(dx, dy, dt, sens, mouse_invert_y())
-            } else {
-                self.mouse_look.reset();
-                (0.0, 0.0)
-            };
-
-            let in_client =
-                (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
-            let mut pad = PadState {
-                right_x,
-                right_y,
-                ..Default::default()
-            };
-            if self.mouse_locked || in_client {
-                if key_down(0x01) {
-                    if self.mouse_locked {
-                        if self.vehicle {
-                            pad.buttons |= LEFT_SHOULDER; // Drive-by fire (LB)
-                        } else {
-                            pad.right_trigger = 1.0; // On-foot shoot (RT)
-                        }
-                    } else {
-                        pad.buttons |= A;
-                    }
-                }
-                if key_down(0x02) {
-                    if self.mouse_locked {
-                        if self.vehicle {
-                            pad.buttons |= LEFT_SHOULDER; // Drive-by aim (LB)
-                        } else {
-                            pad.left_trigger = 1.0; // On-foot aim (LT)
-                        }
-                    } else {
-                        pad.buttons |= B;
-                    }
-                }
-                if key_down(0x04) {
-                    pad.buttons |= RIGHT_STICK; // MMB: Look behind / Special (R3)
-                }
-            }
-            if !self.mouse_locked && in_client {
-                pad.buttons |= mouse_window::menu_scroll(now);
-            }
-            pad
+            Some(convert_xinput_battery(&info))
         }
-        fn driving(&self) -> bool {
-            self.vehicle && self.mouse_locked
+
+        fn set_haptic_motor_state(
+            &mut self,
+            slot: usize,
+            motor_index: u32,
+            params: Option<HapticFeedbackParams>,
+        ) -> HRESULT {
+            let Some(level) = self
+                .haptic_levels
+                .get_mut(slot)
+                .and_then(|m| m.get_mut(motor_index as usize))
+            else {
+                return E_INVALIDARG;
+            };
+            *level = params.map_or(0.0, |p| clamp_motor(p.intensity));
+            let motors = self.haptic_levels[slot];
+            self.rumble(slot, motors);
+            S_OK
         }
     }
 
@@ -1636,7 +2691,8 @@ mod host {
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
-    fn scripted() -> Vec<u8> {
+    fn scripted_into(out: &mut Vec<u8>) {
+        out.clear();
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
             let keys = list.split(',').filter_map(|entry| {
@@ -1665,44 +2721,25 @@ mod host {
             (Instant::now(), keys.collect())
         });
         let (start, keys) = &*SCRIPT;
+        if keys.is_empty() {
+            return;
+        }
         let now = start.elapsed();
-        keys.iter()
-            .filter(|&&(from, to, _)| (from..to).contains(&now))
-            .map(|&(_, _, vk)| vk)
-            .collect()
+        for &(from, to, vk) in keys {
+            if (from..to).contains(&now) {
+                out.push(vk);
+            }
+        }
     }
 
-    /// The foreground window if it belongs to our process.
-    fn foreground_window() -> Option<HWND> {
+    /// Returns the foreground window's thread ID if it belongs to our process.
+    fn foreground_thread() -> Option<u32> {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
-            let hwnd = GetForegroundWindow();
-            if hwnd.is_null() {
-                return None;
-            }
-            GetWindowThreadProcessId(hwnd, &mut process);
-            (process == GetCurrentProcessId()).then_some(hwnd)
+            let tid = GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
+            (process == GetCurrentProcessId()).then_some(tid)
         }
-    }
-
-    /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
-        foreground_window().is_some()
-    }
-
-    fn client_rect_screen(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
-        let mut rect = RECT::default();
-        let mut origin = POINT::default();
-        // SAFETY: these functions write the client bounds and client origin to local storage.
-        unsafe {
-            if GetClientRect(hwnd, &mut rect) == 0
-                || windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin) == 0
-                || rect.right < 1 || rect.bottom < 1 {
-                return None;
-            }
-        }
-        Some((origin.x, origin.y, origin.x + rect.right, origin.y + rect.bottom))
     }
 
     #[test]
@@ -1726,11 +2763,103 @@ mod host {
             (1.0, -1.0, 1.0, 0.0)
         );
     }
+
+    #[test]
+    fn scripted_fallback_vks_drive_sticks_triggers_and_buttons() {
+        let physical = PadState {
+            buttons: B,
+            left_x: 0.25,
+            ..Default::default()
+        };
+        let scripted = super::fallback_vks(&[0x0D, b'W', b'L', b'Z', b'C']);
+        let combined = super::merged(physical, scripted);
+        assert_eq!(combined.buttons, A | B);
+        assert_eq!(combined.left_x, 0.25);
+        assert_eq!(combined.left_y, 1.0);
+        assert_eq!(combined.right_x, 1.0);
+        assert_eq!(combined.left_trigger, 1.0);
+        assert_eq!(combined.right_trigger, 1.0);
+    }
+
+    #[test]
+    fn win32_translate_key_maps_unicode_and_modifiers() {
+        // SAFETY: thread 0 returns the current thread's active keyboard layout.
+        let hkl = unsafe { GetKeyboardLayout(0) };
+        let scan_a = unsafe { MapVirtualKeyW(u32::from(b'A'), MAPVK_VK_TO_VSC_EX) };
+        let plain = [0u8; 256];
+        let (cp, dead) = translate_key(b'A', scan_a, &plain, hkl);
+        assert_eq!(cp, u32::from(b'a'));
+        assert!(!dead);
+
+        let mut shifted = [0u8; 256];
+        shifted[usize::from(VK_SHIFT)] = 0x80;
+        let (cp_shift, dead_shift) = translate_key(b'A', scan_a, &shifted, hkl);
+        assert_eq!(cp_shift, u32::from(b'A'));
+        assert!(!dead_shift);
+
+        // Non-character function key produces code point 0.
+        let scan_f1 = unsafe { MapVirtualKeyW(0x70, MAPVK_VK_TO_VSC_EX) };
+        assert_eq!(translate_key(0x70, scan_f1, &plain, hkl), (0, false));
+    }
+
+    #[test]
+    fn native_gameinput_loads_polls_and_fallback_works() {
+        let mut native = NativeGameInput::try_new()
+            .expect("System32 GameInput.dll should initialize on this Windows PC");
+        assert_eq!(native.rumble_motors(), RUMBLE_MOTORS_ALL);
+
+        let mut keys = Vec::new();
+        for slot in 0..PADS {
+            let _ = native.pad(slot);
+        }
+        native.keys(&mut keys);
+        let mouse = native.mouse();
+        assert!(mouse.is_some());
+        native.rumble(0, [0.0; 4]);
+        drop(native);
+
+        // Forced fallback uses XInput + Win32 with 2-motor rumble advertisement.
+        let mut fallback_src = create_source(false);
+        assert_eq!(fallback_src.rumble_motors(), RUMBLE_MOTORS_XINPUT);
+        fallback_src.keys(&mut keys);
+        assert!(fallback_src.mouse().is_some());
+        fallback_src.rumble(0, [0.0; 4]);
+    }
+
+    #[test]
+    fn xinput_battery_maps_wired_wireless_and_unknown_states() {
+        let wired = convert_xinput_battery(&XINPUT_BATTERY_INFORMATION {
+            BatteryType: BATTERY_TYPE_WIRED,
+            BatteryLevel: BATTERY_LEVEL_FULL,
+        });
+        assert_eq!(wired, BatteryState::WIRED);
+
+        let low = convert_xinput_battery(&XINPUT_BATTERY_INFORMATION {
+            BatteryType: BATTERY_TYPE_ALKALINE,
+            BatteryLevel: BATTERY_LEVEL_LOW,
+        });
+        assert_eq!(low.status, BATTERY_DISCHARGING);
+        assert_eq!((low.remaining_capacity, low.full_charge_capacity), (0.25, 1.0));
+
+        let full = convert_xinput_battery(&XINPUT_BATTERY_INFORMATION {
+            BatteryType: BATTERY_TYPE_NIMH,
+            BatteryLevel: BATTERY_LEVEL_FULL,
+        });
+        assert_eq!(full.status, BATTERY_DISCHARGING);
+        assert_eq!((full.remaining_capacity, full.full_charge_capacity), (1.0, 1.0));
+
+        let unknown = convert_xinput_battery(&XINPUT_BATTERY_INFORMATION {
+            BatteryType: 0,
+            BatteryLevel: 0,
+        });
+        assert_eq!(unknown, BatteryState::UNKNOWN);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     use super::*;
     use crate::HleResolver;
@@ -1738,28 +2867,102 @@ mod tests {
     use victory_loader::Provenance;
     use victory_pe::ImportSymbol;
 
-    #[derive(Default)]
     struct FakeHost {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
-        mouse: PadState,
-        rumble: Vec<(usize, u16, u16)>,
+        mouse: Option<MouseState>,
+        rumble: Vec<(usize, [f32; 4])>,
+        rumble_motors: u32,
+        battery: [Option<BatteryState>; PADS],
+        ffb_powered: [bool; PADS],
+        ffb_gains: Vec<(usize, u32, f32)>,
+        ffb_calls: Vec<(usize, u32)>,
+        ffb_create_hr: HRESULT,
+        haptics: Vec<(usize, u32, Option<HapticFeedbackParams>)>,
+    }
+
+    impl Default for FakeHost {
+        fn default() -> Self {
+            Self {
+                pads: Default::default(),
+                keys: Vec::new(),
+                mouse: None,
+                rumble: Vec::new(),
+                rumble_motors: RUMBLE_MOTORS_XINPUT,
+                battery: Default::default(),
+                ffb_powered: Default::default(),
+                ffb_gains: Vec::new(),
+                ffb_calls: Vec::new(),
+                ffb_create_hr: E_NOTIMPL,
+                haptics: Vec::new(),
+            }
+        }
     }
 
     struct Fake(Arc<Mutex<FakeHost>>);
 
     impl Source for Fake {
+        fn rumble_motors(&self) -> u32 {
+            self.0.lock().unwrap().rumble_motors
+        }
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             self.0.lock().unwrap().pads[slot]
         }
-        fn keys(&mut self) -> Vec<KeyState> {
-            self.0.lock().unwrap().keys.clone()
+        fn keys(&mut self, out: &mut Vec<KeyState>) {
+            out.clear();
+            out.extend_from_slice(&self.0.lock().unwrap().keys);
         }
-        fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            self.0.lock().unwrap().rumble.push((slot, low, high));
-        }
-        fn mouse_pad(&mut self) -> PadState {
+        fn mouse(&mut self) -> Option<MouseState> {
             self.0.lock().unwrap().mouse
+        }
+        fn rumble(&mut self, slot: usize, motors: [f32; 4]) {
+            self.0.lock().unwrap().rumble.push((slot, motors));
+        }
+        fn battery_state(&mut self, slot: usize) -> Option<BatteryState> {
+            self.0.lock().unwrap().battery[slot]
+        }
+        fn create_force_feedback_effect(
+            &mut self,
+            slot: usize,
+            motor_index: u32,
+            _params: *const c_void,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            let mut host = self.0.lock().unwrap();
+            host.ffb_calls.push((slot, motor_index));
+            if !out.is_null() {
+                // SAFETY: checked non-null.
+                unsafe { out.write(std::ptr::null_mut()) };
+            }
+            host.ffb_create_hr
+        }
+        fn is_force_feedback_motor_powered_on(&mut self, slot: usize, _motor_index: u32) -> bool {
+            self.0.lock().unwrap().ffb_powered[slot]
+        }
+        fn set_force_feedback_motor_gain(
+            &mut self,
+            slot: usize,
+            motor_index: u32,
+            master_gain: f32,
+        ) {
+            self.0
+                .lock()
+                .unwrap()
+                .ffb_gains
+                .push((slot, motor_index, master_gain));
+        }
+        fn set_haptic_motor_state(
+            &mut self,
+            slot: usize,
+            motor_index: u32,
+            params: Option<HapticFeedbackParams>,
+        ) -> HRESULT {
+            self.0
+                .lock()
+                .unwrap()
+                .haptics
+                .push((slot, motor_index, params));
+            S_OK
         }
     }
 
@@ -1768,7 +2971,14 @@ mod tests {
     }
 
     fn fake_with(one_pad: bool) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
-        let host = Arc::new(Mutex::new(FakeHost::default()));
+        fake_with_motors(one_pad, RUMBLE_MOTORS_XINPUT)
+    }
+
+    fn fake_with_motors(one_pad: bool, motors: u32) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
+        let host = Arc::new(Mutex::new(FakeHost {
+            rumble_motors: motors,
+            ..Default::default()
+        }));
         let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad);
         hub.poll();
         (hub, host)
@@ -1805,7 +3015,7 @@ mod tests {
         log.lock().unwrap().push((index, current, previous));
     }
 
-    fn register(hub: &Hub, kind: u32, enumeration: u32, log: &Log) -> u64 {
+    fn register(hub: &Hub, input_kind: u32, enumeration: u32, log: &Log) -> u64 {
         type Register = extern "system" fn(
             This,
             *const Device,
@@ -1822,7 +3032,7 @@ mod tests {
         let hr = register(
             &hub.object,
             std::ptr::null(),
-            kind,
+            input_kind,
             1,
             enumeration,
             context,
@@ -1843,31 +3053,48 @@ mod tests {
         }
     }
 
-    fn current(hub: &Hub, kind: u32, device: usize) -> Result<*const Reading, HRESULT> {
+    fn current(hub: &Hub, input_kind: u32, device: usize) -> Result<*const Reading, HRESULT> {
         type Current = extern "system" fn(This, u32, *const Device, Out) -> HRESULT;
         let mut out = std::ptr::null();
         let hr = slot::<Current, _>(&hub.object, 0x20)(
             &hub.object,
-            kind,
+            input_kind,
             &hub.devices[device],
             &mut out,
         );
         result(hr, out)
     }
 
-    fn walk(hub: &Hub, offset: usize, from: *const Reading) -> Result<*const Reading, HRESULT> {
+    fn walk_kind(
+        hub: &Hub,
+        offset: usize,
+        from: *const Reading,
+        input_kind: u32,
+    ) -> Result<*const Reading, HRESULT> {
         type Walk = extern "system" fn(This, *const Reading, u32, *const Device, Out) -> HRESULT;
         let mut out = std::ptr::null();
         let device = reading(from).device;
         let hr =
-            slot::<Walk, _>(&hub.object, offset)(&hub.object, from, GAMEPAD_KIND, device, &mut out);
+            slot::<Walk, _>(&hub.object, offset)(&hub.object, from, input_kind, device, &mut out);
         result(hr, out)
+    }
+
+    fn walk(hub: &Hub, offset: usize, from: *const Reading) -> Result<*const Reading, HRESULT> {
+        walk_kind(hub, offset, from, GAMEPAD_KIND)
     }
 
     fn pad(reading: *const Reading) -> PadState {
         let mut state = PadState::default();
         let get =
             slot::<extern "system" fn(*const Reading, *mut PadState) -> bool, _>(reading, 0xb0);
+        assert!(get(reading, &mut state));
+        state
+    }
+
+    fn mouse(reading: *const Reading) -> MouseState {
+        let mut state = MouseState::default();
+        let get =
+            slot::<extern "system" fn(*const Reading, *mut MouseState) -> bool, _>(reading, 0x80);
         assert!(get(reading, &mut state));
         state
     }
@@ -1995,29 +3222,33 @@ mod tests {
         let log = Log::default();
         register(hub, GAMEPAD_KIND, 2, &log);
         assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
-        let pad = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
+        let pad = |hub: &Hub| match &hub.slots()[FALLBACK].history.back().unwrap().value {
             Value::Pad(p) => *p,
-            Value::Keys(_) => unreachable!(),
+            Value::Keys(_) | Value::Mouse(_) => unreachable!(),
         };
         host.lock().unwrap().keys = vec![key(b'D')];
         hub.poll();
         assert_eq!(pad(hub).left_x, 1.0);
         // A pad is switched on, in any slot: its input arrives, beside the
         // keyboard's, and no device comes or goes.
-        host.lock().unwrap().pads[2] = Some(PadState { buttons: A, left_y: -0.5, ..Default::default() });
+        host.lock().unwrap().pads[2] = Some(PadState {
+            buttons: A,
+            left_y: -0.5,
+            ..Default::default()
+        });
         hub.poll();
         let p = pad(hub);
         assert_eq!((p.buttons, p.left_x, p.left_y), (A, 1.0, -0.5));
         let device: *const Device = &hub.devices[FALLBACK];
-        set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(host.lock().unwrap().rumble, [(2, u16::MAX, 0)]);
+        set_rumble(device, &[1.0, 0.0, 0.25, 0.75]);
+        assert_eq!(host.lock().unwrap().rumble, [(2, [1.0, 0.0, 0.25, 0.75])]);
         // And off again.
         host.lock().unwrap().pads[2] = None;
         host.lock().unwrap().keys.clear();
         hub.poll();
         assert_eq!(pad(hub), PadState::default());
         assert_eq!(log.lock().unwrap().len(), 1);
-        assert!(!hub.state().slots[2].connected);
+        assert!(!hub.slots()[2].connected);
     }
 
     #[test]
@@ -2038,7 +3269,6 @@ mod tests {
 
     #[test]
     fn unregistering_waits_for_a_running_callback() {
-        use std::sync::atomic::AtomicBool;
         static INSIDE: AtomicBool = AtomicBool::new(false);
         static LEAVE: AtomicBool = AtomicBool::new(false);
         static FROM_INSIDE: AtomicU32 = AtomicU32::new(0);
@@ -2075,7 +3305,16 @@ mod tests {
         let mut token = 0;
         let context = (&raw const hub.object).cast_mut().cast();
         assert_eq!(
-            register(&hub.object, std::ptr::null(), GAMEPAD_KIND, 1, 0, context, Some(slow), &mut token),
+            register(
+                &hub.object,
+                std::ptr::null(),
+                GAMEPAD_KIND,
+                1,
+                0,
+                context,
+                Some(slow),
+                &mut token
+            ),
             S_OK
         );
         host.lock().unwrap().pads[1] = Some(PadState::default());
@@ -2084,7 +3323,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let unregister = slot::<extern "system" fn(This, u64, u64) -> bool, _>(&hub.object, 0x68);
-        assert!(!unregister(&hub.object, token, 5000), "times out while it runs");
+        assert!(
+            !unregister(&hub.object, token, 5000),
+            "times out while it runs"
+        );
         let leave = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(50));
             LEAVE.store(true, Ordering::SeqCst);
@@ -2118,105 +3360,452 @@ mod tests {
 
         type Rumble = extern "system" fn(*const Device, *const [f32; 4]);
         let rumble = slot::<Rumble, _>(device, 0x50);
-        rumble(device, &[0.5, 1.0, 1.0, 1.0]);
+        rumble(device, &[0.5, 1.0, 0.25, 0.75]);
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
-        assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
-    }
-
-    #[test]
-    fn driving_keys_steer_and_use_independent_pedals() {
-        let keys = [key(b'W'), key(b'S'), key(b'D')];
-        let pad = keyboard_pad(&keys, true, true);
-        assert_eq!((pad.left_x, pad.left_y, pad.right_trigger, pad.left_trigger), (1.0, 0.0, 1.0, 1.0));
-        let walking = keyboard_pad(&[key(b'W')], true, false);
-        assert_eq!((walking.left_y, walking.right_trigger), (1.0, 0.0));
-    }
-
-    #[test]
-    fn gta_kbm_maps_pc_style_keys_and_smooths_mouse_look() {
-        let keys = vec![
-            key(b'W'),
-            key(0xA0), // Left Shift -> A (Sprint)
-            key(0x20), // Space -> X (Jump)
-            key(b'R'), // R -> B (Reload)
-            key(b'F'), // F -> Y (Enter/Exit vehicle)
-            key(0x09), // Tab -> LB (Weapon wheel)
-            key(b'Q'), // Q -> RB (Cover)
-            key(0xA2), // Left Ctrl -> L3 (Crouch)
-            key(b'C'), // C -> R3 (Look behind), not RT
-            key(b'E'), // E -> D-pad Right (Interact)
-            key(b'Z'), // Z -> D-pad Down (Minimap), not LT
-            key(b'V'), // V -> View (Camera)
-            key(0x1B), // Esc -> Menu
-        ];
-        let mapped = fallback_for(&keys, true);
         assert_eq!(
-            mapped.buttons,
-            A | X
-                | B
-                | Y
-                | LEFT_SHOULDER
-                | RIGHT_SHOULDER
-                | LEFT_STICK
-                | RIGHT_STICK
-                | RIGHT
-                | DOWN
-                | VIEW
-                | MENU
+            host.lock().unwrap().rumble,
+            [(2, [0.5, 1.0, 0.25, 0.75]), (2, [0.0; 4])]
         );
-        assert_eq!(mapped.left_y, 1.0);
-        assert_eq!(mapped.left_trigger, 0.0);
-        assert_eq!(mapped.right_trigger, 0.0);
+    }
 
-        // Mouse pad merges cleanly into the stand-in pad.
+    #[test]
+    fn impulse_trigger_rumble_forwards_four_motors_and_advertises_capabilities() {
+        // Native 4-motor hub in one_pad = false mode.
+        let (hub_multi, host_multi) = fake_with_motors(false, RUMBLE_MOTORS_ALL);
+        assert_eq!(hub_multi.devices[0].info.rumble_motors, RUMBLE_MOTORS_ALL);
+        assert_eq!(hub_multi.devices[KEYBOARD].info.rumble_motors, 0);
+        assert_eq!(hub_multi.devices[MOUSE].info.rumble_motors, 0);
+
+        host_multi.lock().unwrap().pads[1] = Some(PadState::default());
+        hub_multi.poll();
+        set_rumble(&hub_multi.devices[1], &[0.2, 0.4, 0.6, 0.8]);
+        set_rumble(&hub_multi.devices[1], &[1.5, -0.5, f32::NAN, 0.3]);
+        assert_eq!(
+            host_multi.lock().unwrap().rumble,
+            [(1, [0.2, 0.4, 0.6, 0.8]), (1, [1.0, 0.0, 0.0, 0.3])]
+        );
+
+        // Native 4-motor hub in one_pad = true mode forwards to all connected pads.
+        let (hub_one, host_one) = fake_with_motors(true, RUMBLE_MOTORS_ALL);
+        assert_eq!(
+            hub_one.devices[FALLBACK].info.rumble_motors,
+            RUMBLE_MOTORS_ALL
+        );
+        host_one.lock().unwrap().pads[0] = Some(PadState::default());
+        host_one.lock().unwrap().pads[3] = Some(PadState::default());
+        hub_one.poll();
+        set_rumble(&hub_one.devices[FALLBACK], &[0.1, 0.2, 0.9, 1.0]);
+        assert_eq!(
+            host_one.lock().unwrap().rumble,
+            [(0, [0.1, 0.2, 0.9, 1.0]), (3, [0.1, 0.2, 0.9, 1.0])]
+        );
+    }
+
+    #[test]
+    fn mouse_connects_reads_walks_history_and_disconnects() {
+        assert_eq!(size_of::<MouseState>(), 40);
         let (hub, host) = fake();
-        {
-            let mut h = host.lock().unwrap();
-            h.keys = vec![key(b'W')];
-            h.mouse = PadState {
-                buttons: RIGHT_STICK,
-                left_trigger: 1.0,
-                right_trigger: 1.0,
-                right_x: 0.75,
-                right_y: -0.25,
-                ..Default::default()
-            };
-        }
-        hub.poll();
-        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        let got = pad(r);
-        assert_eq!(got.buttons, RIGHT_STICK);
-        assert_eq!(
-            (
-                got.left_y,
-                got.left_trigger,
-                got.right_trigger,
-                got.right_x,
-                got.right_y
-            ),
-            (1.0, 1.0, 1.0, 0.75, -0.25)
-        );
-        release(r);
+        let log = Log::default();
+        register(hub, MOUSE_KIND, 2, &log);
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(current(hub, MOUSE_KIND, MOUSE), Err(DEVICE_DISCONNECTED));
 
-        let mut look = MouseLook::default();
-        let (rx, ry) = look.step(20, -10, POLL, 1.0, false);
-        assert!(
-            (0.3..=1.0).contains(&rx),
-            "mouse right should push +right_x, got {rx}"
+        let m1 = MouseState {
+            buttons: MOUSE_LEFT,
+            position_x: 120,
+            position_y: -45,
+            wheel_x: 0,
+            wheel_y: 120,
+        };
+        host.lock().unwrap().mouse = Some(m1);
+        hub.poll();
+        assert_eq!(*log.lock().unwrap(), [(MOUSE, STATUS_CONNECTED, 0)]);
+
+        let r1 = current(hub, MOUSE_KIND, MOUSE).unwrap();
+        assert_eq!(mouse(r1), m1);
+        // Wildcard device lookup also finds the mouse.
+        type Current = extern "system" fn(This, u32, *const Device, Out) -> HRESULT;
+        let mut out = std::ptr::null();
+        assert_eq!(
+            slot::<Current, _>(&hub.object, 0x20)(&hub.object, MOUSE_KIND, std::ptr::null(), &mut out),
+            S_OK
         );
-        assert!(
-            (0.15..=1.0).contains(&ry),
-            "mouse up (-dy) should push +right_y, got {ry}"
-        );
-        // Inverted Y flips the vertical axis.
-        look.reset();
-        let (_, ry_inv) = look.step(0, -10, POLL, 1.0, true);
-        assert!(ry_inv < -0.15, "invert_y should flip right_y, got {ry_inv}");
-        // Decays back to zero when the mouse stops moving.
-        for _ in 0..40 {
-            look.step(0, 0, POLL, 1.0, false);
+        assert_eq!(out.cast::<Reading>(), r1);
+        release(out.cast());
+
+        // Mouse reading is not a gamepad reading.
+        let mut dummy_pad = PadState::default();
+        assert!(!slot::<extern "system" fn(*const Reading, *mut PadState) -> bool, _>(r1, 0xb0)(
+            r1,
+            &mut dummy_pad
+        ));
+
+        let m2 = MouseState {
+            buttons: MOUSE_RIGHT | MOUSE_BUTTON4,
+            position_x: 300,
+            position_y: 500,
+            wheel_x: -1,
+            wheel_y: 240,
+        };
+        host.lock().unwrap().mouse = Some(m2);
+        hub.poll();
+        let r2 = current(hub, MOUSE_KIND, MOUSE).unwrap();
+        assert_eq!(mouse(r2), m2);
+        assert_eq!(walk_kind(hub, 0x30, r2, MOUSE_KIND), Ok(r1));
+        assert_eq!(walk_kind(hub, 0x28, r1, MOUSE_KIND), Ok(r2));
+        for r in [r1, r1, r2, r2] {
+            release(r);
         }
-        assert_eq!(look.step(0, 0, POLL, 1.0, false), (0.0, 0.0));
+
+        host.lock().unwrap().mouse = None;
+        hub.poll();
+        assert_eq!(log.lock().unwrap()[1..], [(MOUSE, 0, STATUS_CONNECTED)]);
+        assert_eq!(current(hub, MOUSE_KIND, MOUSE), Err(DEVICE_DISCONNECTED));
+    }
+
+    #[test]
+    fn reading_callbacks_deliver_filter_stop_and_synchronize_unregister() {
+        type RegisterReading = extern "system" fn(
+            This,
+            *const Device,
+            u32,
+            f32,
+            *mut c_void,
+            Option<ReadingCallback>,
+            *mut u64,
+        ) -> HRESULT;
+        type ReadingLog = Mutex<Vec<(u64, u32, u64)>>;
+
+        extern "system" fn record_reading(
+            token: u64,
+            context: *mut c_void,
+            r: *const Reading,
+            overrun: bool,
+        ) {
+            assert!(!overrun);
+            // SAFETY: test passes `&ReadingLog` and valid `Reading`.
+            let log = unsafe { &*(context as *const ReadingLog) };
+            let r = reading(r);
+            log.lock().unwrap().push((token, r.kind(), r.sequence));
+        }
+
+        let (hub, host) = fake();
+        let reg = slot::<RegisterReading, _>(&hub.object, 0x40);
+        let stop = slot::<extern "system" fn(This, u64), _>(&hub.object, 0x60);
+        let unregister = slot::<extern "system" fn(This, u64, u64) -> bool, _>(&hub.object, 0x68);
+
+        // Invalid arguments fail cleanly and zero out token.
+        let mut tok = 99;
+        assert_eq!(
+            reg(&hub.object, std::ptr::null(), GAMEPAD_KIND, 0.0, std::ptr::null_mut(), None, &mut tok),
+            E_INVALIDARG
+        );
+        assert_eq!(tok, 0);
+
+        let pad_log = ReadingLog::default();
+        let mouse_log = ReadingLog::default();
+        let mut pad_tok = 0;
+        let mut mouse_tok = 0;
+        // Pad callback on slot 0 with analog threshold 0.25.
+        assert_eq!(
+            reg(
+                &hub.object,
+                &hub.devices[0],
+                GAMEPAD_KIND,
+                0.25,
+                (&pad_log as *const ReadingLog).cast_mut().cast(),
+                Some(record_reading),
+                &mut pad_tok,
+            ),
+            S_OK
+        );
+        // Mouse callback on any device.
+        assert_eq!(
+            reg(
+                &hub.object,
+                std::ptr::null(),
+                MOUSE_KIND,
+                0.0,
+                (&mouse_log as *const ReadingLog).cast_mut().cast(),
+                Some(record_reading),
+                &mut mouse_tok,
+            ),
+            S_OK
+        );
+
+        // Pad 0 connects: delivered once.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            left_x: 0.0,
+            ..Default::default()
+        });
+        hub.poll();
+        assert_eq!(pad_log.lock().unwrap().len(), 1);
+        assert!(mouse_log.lock().unwrap().is_empty());
+
+        // Analog change below threshold (0.1 < 0.25): filtered out.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            left_x: 0.1,
+            ..Default::default()
+        });
+        hub.poll();
+        assert_eq!(pad_log.lock().unwrap().len(), 1);
+
+        // Analog change meeting threshold (0.3 >= 0.25): delivered.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            left_x: 0.3,
+            ..Default::default()
+        });
+        hub.poll();
+        assert_eq!(pad_log.lock().unwrap().len(), 2);
+
+        // Pad 1 change does not trigger slot 0's callback.
+        host.lock().unwrap().pads[1] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        hub.poll();
+        assert_eq!(pad_log.lock().unwrap().len(), 2);
+
+        // Mouse reading triggers mouse callback only.
+        host.lock().unwrap().mouse = Some(MouseState {
+            buttons: MOUSE_LEFT,
+            position_x: 10,
+            ..Default::default()
+        });
+        hub.poll();
+        assert_eq!(mouse_log.lock().unwrap().len(), 1);
+        assert_eq!(mouse_log.lock().unwrap()[0].1, MOUSE_KIND);
+
+        // StopCallback halts future delivery.
+        stop(&hub.object, mouse_tok);
+        host.lock().unwrap().mouse = Some(MouseState {
+            buttons: MOUSE_RIGHT,
+            position_x: 20,
+            ..Default::default()
+        });
+        hub.poll();
+        assert_eq!(mouse_log.lock().unwrap().len(), 1);
+
+        assert!(unregister(&hub.object, pad_tok, 5000));
+
+        // Verify UnregisterCallback waits for an in-flight reading callback.
+        static R_INSIDE: AtomicBool = AtomicBool::new(false);
+        static R_LEAVE: AtomicBool = AtomicBool::new(false);
+        static R_SELF_FAIL: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn slow_reading(
+            token: u64,
+            context: *mut c_void,
+            _r: *const Reading,
+            _overrun: bool,
+        ) {
+            let unreg = slot::<extern "system" fn(This, u64, u64) -> bool, _>(context, 0x68);
+            if !unreg(context.cast(), token, 0) {
+                R_SELF_FAIL.fetch_add(1, Ordering::SeqCst);
+            }
+            R_INSIDE.store(true, Ordering::SeqCst);
+            while !R_LEAVE.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let mut slow_tok = 0;
+        let ctx = (&raw const hub.object).cast_mut().cast();
+        assert_eq!(
+            reg(
+                &hub.object,
+                std::ptr::null(),
+                MOUSE_KIND,
+                0.0,
+                ctx,
+                Some(slow_reading),
+                &mut slow_tok,
+            ),
+            S_OK
+        );
+        host.lock().unwrap().mouse = Some(MouseState {
+            position_x: 99,
+            ..Default::default()
+        });
+        let poller = std::thread::spawn(|| hub.poll());
+        while !R_INSIDE.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!unregister(&hub.object, slow_tok, 5000));
+        let releaser = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(40));
+            R_LEAVE.store(true, Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        assert!(unregister(&hub.object, slow_tok, u64::MAX));
+        assert!(t0.elapsed() >= Duration::from_millis(30));
+        assert_eq!(R_SELF_FAIL.load(Ordering::SeqCst), 1);
+        poller.join().unwrap();
+        releaser.join().unwrap();
+    }
+
+    #[test]
+    fn battery_state_populates_sensible_defaults_and_forwards_with_null_guard() {
+        type GetBattery = extern "system" fn(*const Device, *mut BatteryState);
+
+        let (hub, host) = fake();
+        let pad0 = &hub.devices[0] as *const Device;
+        let kbd = &hub.devices[KEYBOARD] as *const Device;
+        let get_bat = slot::<GetBattery, _>(pad0, 0x28);
+
+        // Null pointer guard does not crash.
+        get_bat(pad0, std::ptr::null_mut());
+
+        // Keyboard reports wired/not-present with initialized capacities (never garbage).
+        let mut state = BatteryState {
+            charge_rate: f32::NAN,
+            max_charge_rate: f32::NAN,
+            remaining_capacity: -99.0,
+            full_charge_capacity: -99.0,
+            status: 0x7FFF,
+        };
+        get_bat(kbd, &mut state);
+        assert_eq!(state, BatteryState::WIRED);
+
+        // Fallback pad without host battery info populates clean wired default.
+        state.status = 0x7FFF;
+        get_bat(pad0, &mut state);
+        assert_eq!(state, BatteryState::WIRED);
+
+        // Host battery state forwards verbatim.
+        let wireless = BatteryState {
+            charge_rate: -0.1,
+            max_charge_rate: 1.0,
+            remaining_capacity: 0.65,
+            full_charge_capacity: 1.0,
+            status: BATTERY_DISCHARGING,
+        };
+        host.lock().unwrap().battery[0] = Some(wireless);
+        get_bat(pad0, &mut state);
+        assert_eq!(state, wireless);
+
+        // one_pad mode forwards from the first connected host pad and falls back to WIRED.
+        let (hub_one, host_one) = fake_with(true);
+        let one = &hub_one.devices[FALLBACK] as *const Device;
+        let get_bat_one = slot::<GetBattery, _>(one, 0x28);
+        get_bat_one(one, &mut state);
+        assert_eq!(state, BatteryState::WIRED);
+
+        host_one.lock().unwrap().pads[2] = Some(PadState::default());
+        host_one.lock().unwrap().battery[2] = Some(wireless);
+        hub_one.poll();
+        get_bat_one(one, &mut state);
+        assert_eq!(state, wireless);
+    }
+
+    #[test]
+    fn force_feedback_and_haptic_vtable_slots_wire_and_forward_cleanly() {
+        type CreateFfb =
+            extern "system" fn(*const Device, u32, *const c_void, *mut *mut c_void) -> HRESULT;
+        type IsFfbPowered = extern "system" fn(*const Device, u32) -> bool;
+        type SetFfbGain = extern "system" fn(*const Device, u32, f32);
+        type SetHaptic =
+            extern "system" fn(*const Device, u32, *const HapticFeedbackParams) -> HRESULT;
+
+        let (hub, host) = fake_with_motors(false, RUMBLE_MOTORS_ALL);
+        let pad1 = &hub.devices[1] as *const Device;
+        let mouse = &hub.devices[MOUSE] as *const Device;
+        assert_eq!(hub.devices[1].info.force_feedback_motor_count, 0);
+
+        let create_ffb = slot::<CreateFfb, _>(pad1, 0x30);
+        let is_powered = slot::<IsFfbPowered, _>(pad1, 0x38);
+        let set_gain = slot::<SetFfbGain, _>(pad1, 0x40);
+        let set_haptic = slot::<SetHaptic, _>(pad1, 0x48);
+
+        // CreateForceFeedbackEffect nulls out pointer on invalid args and unsupported devices.
+        let mut effect = 0x1234usize as *mut c_void;
+        assert_eq!(create_ffb(pad1, 0, std::ptr::null(), &mut effect), E_INVALIDARG);
+        assert!(effect.is_null());
+
+        let dummy_param = 0u64;
+        effect = 0x1234usize as *mut c_void;
+        assert_eq!(
+            create_ffb(mouse, 0, (&raw const dummy_param).cast(), &mut effect),
+            E_NOTIMPL
+        );
+        assert!(effect.is_null());
+
+        effect = 0x1234usize as *mut c_void;
+        assert_eq!(
+            create_ffb(pad1, 0, (&raw const dummy_param).cast(), &mut effect),
+            E_NOTIMPL
+        );
+        assert!(effect.is_null());
+        assert_eq!(host.lock().unwrap().ffb_calls, [(1, 0)]);
+
+        // IsForceFeedbackMotorPoweredOn returns false by default (never truthy E_NOTIMPL) and forwards.
+        assert!(!is_powered(pad1, 0));
+        assert!(!is_powered(mouse, 0));
+        host.lock().unwrap().ffb_powered[1] = true;
+        assert!(is_powered(pad1, 0));
+
+        // SetForceFeedbackMotorGain clamps and forwards.
+        set_gain(pad1, 0, 1.75);
+        set_gain(pad1, 0, f32::NAN);
+        set_gain(mouse, 0, 0.5);
+        assert_eq!(host.lock().unwrap().ffb_gains, [(1, 0, 1.0), (1, 0, 0.0)]);
+
+        // SetHapticMotorState sanitizes intensity, handles null stop, and rejects non-pads.
+        assert_eq!(set_haptic(mouse, 0, std::ptr::null()), E_NOTIMPL);
+        let params = HapticFeedbackParams {
+            waveform_index: 2,
+            duration: 50_000,
+            intensity: 1.5,
+            play_count: 1,
+            repeat_delay: 0,
+        };
+        assert_eq!(set_haptic(pad1, 2, &params), S_OK);
+        assert_eq!(set_haptic(pad1, 2, std::ptr::null()), S_OK);
+        assert_eq!(
+            host.lock().unwrap().haptics,
+            [
+                (
+                    1,
+                    2,
+                    Some(HapticFeedbackParams {
+                        intensity: 1.0,
+                        ..params
+                    })
+                ),
+                (1, 2, None)
+            ]
+        );
+
+        // one_pad mode forwards haptics to all connected host pads and succeeds cleanly when none connected.
+        let (hub_one, host_one) = fake_with_motors(true, RUMBLE_MOTORS_ALL);
+        let one = &hub_one.devices[FALLBACK] as *const Device;
+        let set_haptic_one = slot::<SetHaptic, _>(one, 0x48);
+        assert_eq!(set_haptic_one(one, 3, &params), S_OK);
+        assert!(host_one.lock().unwrap().haptics.is_empty());
+
+        host_one.lock().unwrap().pads[0] = Some(PadState::default());
+        host_one.lock().unwrap().pads[3] = Some(PadState::default());
+        hub_one.poll();
+        assert_eq!(set_haptic_one(one, 3, &params), S_OK);
+        assert_eq!(
+            host_one.lock().unwrap().haptics,
+            [
+                (
+                    0,
+                    3,
+                    Some(HapticFeedbackParams {
+                        intensity: 1.0,
+                        ..params
+                    })
+                ),
+                (
+                    3,
+                    3,
+                    Some(HapticFeedbackParams {
+                        intensity: 1.0,
+                        ..params
+                    })
+                ),
+            ]
+        );
     }
 }

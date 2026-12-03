@@ -19,9 +19,6 @@ victory-shader.workspace = true
 [build-dependencies]
 blake3.workspace = true
 
-[target.'cfg(windows)'.build-dependencies]
-cc = "1"
-
 [dev-dependencies]
 tempfile.workspace = true
 

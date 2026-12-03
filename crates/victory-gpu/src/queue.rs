@@ -244,9 +244,6 @@ fn submit_split(this: This, lists: &[This]) {
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
         host.execute(&now);
-        // They have run: return their fresh tables' dynamic slots immediately
-        // (PR #223 — lists are not detached here).
-        crate::list::tables_done(&lists[..cut]);
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -478,6 +475,70 @@ pub(crate) fn behind_line(frames: f64) {
     }
 }
 
+/// Probe B (`ARCH-16`): zero-overhead guest queue submission counters by queue `kind`
+/// (`0` = Direct, `2` = Compute, `3` = Copy, other = bucket 3).
+static PROBE_B_SUBS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static PROBE_B_LISTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+#[cfg(any(windows, test))]
+static PROBE_B_PREV_SUBS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+#[cfg(any(windows, test))]
+static PROBE_B_PREV_LISTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn probe_b_bucket(kind: u32) -> usize {
+    match kind {
+        0 => 0,
+        2 => 1,
+        3 => 2,
+        _ => 3,
+    }
+}
+
+fn record_probe_b(kind: u32, lists: u32) {
+    let idx = probe_b_bucket(kind);
+    PROBE_B_SUBS[idx].fetch_add(1, Ordering::Relaxed);
+    PROBE_B_LISTS[idx].fetch_add(u64::from(lists), Ordering::Relaxed);
+}
+
+#[cfg(any(windows, test))]
+fn probe_b_take_delta() -> ([u64; 4], [u64; 4], [u64; 4]) {
+    let mut d_subs = [0u64; 4];
+    let mut d_lists = [0u64; 4];
+    let mut tot_subs = [0u64; 4];
+    for i in 0..4 {
+        let s = PROBE_B_SUBS[i].load(Ordering::Relaxed);
+        let l = PROBE_B_LISTS[i].load(Ordering::Relaxed);
+        d_subs[i] = s.saturating_sub(PROBE_B_PREV_SUBS[i].swap(s, Ordering::Relaxed));
+        d_lists[i] = l.saturating_sub(PROBE_B_PREV_LISTS[i].swap(l, Ordering::Relaxed));
+        tot_subs[i] = s;
+    }
+    (d_subs, d_lists, tot_subs)
+}
+
+/// Logs a compact 1-line Probe B summary of guest command-queue submissions by kind
+/// (called every 5 s off `victory-meter`).
+#[cfg(windows)]
+pub(crate) fn probe_b_line(frames: f64) {
+    let (d_subs, d_lists, tot_subs) = probe_b_take_delta();
+    if tot_subs.iter().all(|&c| c == 0) {
+        return;
+    }
+    let f = frames.max(1.0);
+    tracing::info!(
+        "probe B (guest queues): direct {:.1} subs/f ({:.1} lists/f, total {}), compute {:.1} subs/f ({:.1} lists/f, total {}), copy {:.1} subs/f ({:.1} lists/f, total {}), other {:.1} subs/f (total {})",
+        d_subs[0] as f64 / f,
+        d_lists[0] as f64 / f,
+        tot_subs[0],
+        d_subs[1] as f64 / f,
+        d_lists[1] as f64 / f,
+        tot_subs[1],
+        d_subs[2] as f64 / f,
+        d_lists[2] as f64 / f,
+        tot_subs[2],
+        d_subs[3] as f64 / f,
+        tot_subs[3],
+    );
+}
+
 /// Whether a queue may pass `wait`: memory holds the value, or, with
 /// submissions sent to the card without a wait (`crate::host::late`), it
 /// will once those in the air have run.
@@ -571,6 +632,9 @@ extern "system" fn release(this: This) -> u32 {
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
+    }
+    if !this.is_null() {
+        record_probe_b(queue(this).kind, count);
     }
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -800,17 +864,37 @@ extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
         return E_INVALIDARG;
     }
     // SAFETY: checked non-null.
-    unsafe { out.write(TIMESTAMP_FREQUENCY) };
+    unsafe { out.write(effective_timestamp_frequency()) };
     S_OK
 }
 const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
+
+/// Effective GPU timestamp frequency in ticks per second: the host direct
+/// queue's `GetTimestampFrequency()` when native queries are enabled and a
+/// host GPU is available, otherwise [`TIMESTAMP_FREQUENCY`].
+pub(crate) fn effective_timestamp_frequency() -> u64 {
+    #[cfg(windows)]
+    if crate::query::enabled() {
+        static HOST_FREQ: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        if let Some(freq) = *HOST_FREQ.get_or_init(|| {
+            crate::host::host().and_then(crate::host::Host::timestamp_frequency)
+        }) {
+            return freq;
+        }
+    }
+    TIMESTAMP_FREQUENCY
+}
+
+fn ticks_from_nanos(nanos: u128, freq: u64) -> u64 {
+    (nanos.saturating_mul(u128::from(freq)) / 1_000_000_000) as u64
+}
 
 /// What a list's bottom-of-pipe write stores when the list has run.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Written {
     Value(u64),
-    /// The GPU clock: [`TIMESTAMP_FREQUENCY`] ticks per second since the
-    /// process started (our GPU work is done on the CPU's timeline).
+    /// The GPU clock: [`effective_timestamp_frequency`] ticks per second since
+    /// the process started (synthetic bottom-of-pipe timeline).
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
@@ -824,7 +908,7 @@ impl Written {
             Written::GpuTimestamp => {
                 static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
                 let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
-                let now = (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64;
+                let now = ticks_from_nanos(elapsed.as_nanos(), effective_timestamp_frequency());
                 #[cfg(all(windows, feature = "diagnostics"))]
                 crate::host::spans::stamped(at as usize, now);
                 as_loaded(now, at as usize, gpu_load())
@@ -857,7 +941,7 @@ fn gpu_load() -> u64 {
     static LOAD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *LOAD.get_or_init(|| {
         let ms = std::env::var("VICTORY_GPU_LOAD_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
-        ms * (TIMESTAMP_FREQUENCY / 1000)
+        (u128::from(ms).saturating_mul(u128::from(effective_timestamp_frequency())) / 1_000) as u64
     })
 }
 
@@ -886,7 +970,6 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "diagnostics")]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
@@ -1221,7 +1304,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+const METHODS: [(usize, *const ()); 19] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1237,7 +1320,20 @@ const METHODS: [(usize, *const ()); 15] = [
     (30, present as *const ()),              // 0xf0
     (33, execute_x as *const ()),            // 0x108
     (32, signal2_x as *const ()),            // 0x100
+    // SuspendX and ResumeX: nothing of ours runs between the title's
+    // submissions, so there is nothing to stop or start.
+    (21, object::ignore as *const ()), // 0xa8
+    (22, object::ignore as *const ()), // 0xb0
+    (34, object::ignore as *const ()), // 0x110 EnableLiveDebuggingX
+    (35, wait_x as *const ()),         // 0x118 WaitX
 ];
+
+/// WaitX: [`wait`] with top-of-pipe sync parameters.
+/// shortcut: the parameters (when in the pipe the wait takes hold) are
+/// ignored: our submissions run whole.
+extern "system" fn wait_x(this: This, fence: This, value: u64, _sync: *const u8) -> HRESULT {
+    wait(this, fence, value)
+}
 
 /// Newer titles' queues have two more methods before Signal, which moved
 /// from 0x70 to 0x80: every slot from 0x70 on is two later (taken here as
@@ -1250,8 +1346,8 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-const fn queue_table(newer: bool) -> [*const (); 36] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
+const fn queue_table(newer: bool) -> [*const (); 38] {
+    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 38>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
@@ -1261,8 +1357,8 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+static FUNCTIONS: Table<38> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {
@@ -1330,9 +1426,19 @@ mod tests {
     #[test]
     fn newer_queues_have_their_methods_two_slots_later() {
         let (old, new) = (queue_table(false), queue_table(true));
+        assert_eq!(old.len(), 38);
+        assert_eq!(new.len(), 38);
         assert_eq!(old[10], new[10]); // submission stays at 0x50
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
+        assert_eq!(old[21], object::ignore as *const ()); // SuspendX 0xa8
+        assert_eq!(old[22], object::ignore as *const ()); // ResumeX 0xb0
+        assert_eq!(new[23], object::ignore as *const ()); // SuspendX 0xb8
+        assert_eq!(new[24], object::ignore as *const ()); // ResumeX 0xc0
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
+        assert_eq!(old[34], object::ignore as *const ()); // EnableLiveDebuggingX 0x110
+        assert_eq!(new[36], object::ignore as *const ()); // EnableLiveDebuggingX 0x120
+        assert_eq!(old[35], wait_x as *const ()); // WaitX 0x118
+        assert_eq!(new[37], wait_x as *const ()); // WaitX 0x128
         assert_eq!(new[35], execute_x as *const ()); // 0x118
     }
 
@@ -1354,5 +1460,37 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+
+    #[test]
+    fn timestamp_ticks_handle_arbitrary_frequencies() {
+        // 1 second at 27 MHz, 25 MHz, 100 MHz, and 1.2 GHz (non-divisors and >1GHz).
+        assert_eq!(ticks_from_nanos(1_000_000_000, 27_000_000), 27_000_000);
+        assert_eq!(ticks_from_nanos(1_000_000_000, 25_000_000), 25_000_000);
+        assert_eq!(ticks_from_nanos(1_000_000_000, 100_000_000), 100_000_000);
+        assert_eq!(ticks_from_nanos(1_000_000_000, 1_200_000_000), 1_200_000_000);
+        assert_eq!(ticks_from_nanos(500_000_000, 27_000_000), 13_500_000);
+        assert!(effective_timestamp_frequency() > 0);
+    }
+
+    #[test]
+    fn probe_b_counts_guest_queue_submissions_by_kind() {
+        assert_eq!(probe_b_bucket(0), 0);
+        assert_eq!(probe_b_bucket(2), 1);
+        assert_eq!(probe_b_bucket(3), 2);
+        assert_eq!(probe_b_bucket(1), 3);
+        let _ = probe_b_take_delta();
+        record_probe_b(0, 4);
+        record_probe_b(2, 3);
+        record_probe_b(2, 2);
+        record_probe_b(3, 1);
+        let (subs, lists, totals) = probe_b_take_delta();
+        assert_eq!(subs[0], 1);
+        assert_eq!(lists[0], 4);
+        assert_eq!(subs[1], 2);
+        assert_eq!(lists[1], 5);
+        assert_eq!(subs[2], 1);
+        assert_eq!(lists[2], 1);
+        assert!(totals[0] >= 1 && totals[1] >= 2 && totals[2] >= 1);
     }
 }

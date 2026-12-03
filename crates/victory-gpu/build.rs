@@ -16,12 +16,6 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn main() {
-    #[cfg(windows)]
-    {
-        println!("cargo:rerun-if-changed=src/seh_pso.c");
-        cc::Build::new().file("src/seh_pso.c").compile("victory_seh_pso");
-    }
-
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.join("..");
     let root = crates.join("..");

@@ -76,12 +76,27 @@ use crate::descriptor::host::HostHeap;
 use crate::host::{HostList, host};
 use crate::shadow::Shadow;
 
-/// Copies that can be numbered (the run of heap slots is one longer).
-const COPIES: u32 = (1 << 12) - 1;
 /// A directory page.
 const PAGE: u64 = 1 << 16;
-/// An arena's bytes.
-const ARENA: u64 = 64 << 20;
+/// An arena's bytes for builder (`Use::Builds`) workloads (16 MiB = 256 × 64 KiB pages).
+const ARENA: u64 = 16 << 20;
+/// Number of 64 KiB pages per builder arena (`256`).
+const ARENA_PAGES: usize = (ARENA / PAGE) as usize;
+/// Initial arena size for read-only (`Use::Reads`) workloads (4 MiB = 64 pages),
+/// saving Local VRAM + CPU RAM in RT-Off when only a few pages are touched.
+const READ_ARENA: u64 = 4 << 20;
+/// Upper arena (`idx >= 1`) occupancy threshold (%) below which live pages are
+/// incrementally compacted into lower arenas so the upper arena can be reclaimed.
+const COMPACT_MAX_OCCUPANCY_PCT: usize = 50;
+/// Minimum frames between incremental upper-arena compaction sweeps in `ready()`/`premap_range()`.
+const COMPACT_INTERVAL_FRAMES: u64 = 60;
+/// Minimum idle frames before an unowned, unpinned arena page whose guest VA is
+/// unmapped may be safely reclaimed during `look_again()`.
+const UNMAPPED_PAGE_IDLE_FRAMES: u64 = 120;
+/// Shared null UAV buffer size replacing retired empty arena slots in `copies`.
+const NULL_COPY_BYTES: u64 = 4096;
+/// Frames before unowned, unpinned arena pages are swept when DXR ephemeral release is active.
+const STALE_EXTRACTED_FRAMES: u64 = 120;
 /// What is compared at a time.
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
@@ -92,8 +107,8 @@ const WINDOWS: usize = 512;
 const PACKED: u64 = 64 << 20;
 /// For so many frames what a page holds may still be on its way.
 const YOUNG: u64 = 4;
-/// Free pages there are, at least, when a list is recorded.
-const SPARE: usize = 1024;
+/// Free pages there are, at least, when a list is recorded (1 full 16 MiB arena).
+const SPARE: usize = ARENA_PAGES;
 /// A packed structure not named for so many frames is another one.
 const AGAIN: u64 = 8;
 /// From a root view; from one that is written (a structure being built).
@@ -101,13 +116,32 @@ const VIEW: u64 = 256 << 10;
 const BUILT: u64 = 4 << 20;
 /// The biggest title buffer whose builder results come back.
 const BACK: u64 = 256 << 10;
-/// Pages taken from the faults, of one frame and in all, at most: a ray in a
+/// Pages taken from the faults, of one frame and live cap: a ray in a
 /// structure that is not right goes anywhere, and 2,048 a frame took all the
-/// pages there are in the first seconds (run light-4).
-const FAULTS: usize = 128;
-const FAULTS_ALL: usize = 2048;
+/// pages there are in the first seconds (run light-4). Default live cap is
+/// 16,384 pages (1 GiB, overridable via `VICTORY_MEMORY_FAULTS_MAX`), with
+/// safe LRU eviction of cold unpinned faulted pages instead of starving with `made=0`.
+const FAULTS: usize = 256;
+const DEFAULT_FAULTS_ALL: usize = 16_384;
+/// Minimum age (in frames) before a cold unpinned/unowned faulted page may be LRU-evicted.
+const COLD_FAULT_AGE_FRAMES: u64 = 32;
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
+
+fn parse_faults_all_limit(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_FAULTS_ALL)
+        .min(MOST)
+}
+
+fn faults_all_limit() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let raw = std::env::var("VICTORY_MEMORY_FAULTS_MAX").ok();
+        parse_faults_all_limit(raw.as_deref())
+    })
+}
 
 /// What a draw or dispatch does with title memory by address.
 #[derive(Clone, Copy, PartialEq)]
@@ -132,6 +166,61 @@ struct Held {
     /// them alone.
     owners: u32,
     theirs: bool,
+    /// In-flight Native DXR `ExtractStaticBlas` submissions currently reading this page.
+    pinned: u32,
+    /// True if this arena page was mapped via `take_faults` (counted in `Memory::live_faulted`).
+    faulted: bool,
+}
+
+impl Held {
+    #[inline]
+    fn last_touch_frame(&self) -> u64 {
+        if self.looked == u64::MAX { self.born } else { self.looked }
+    }
+}
+
+/// One backing arena (`4 MiB` for `Use::Reads`, `16 MiB` for `Use::Builds`).
+struct ArenaInfo {
+    /// Index in `Memory::copies`.
+    copy: usize,
+    /// Host CPU virtual address returned by `crate::upload::reserve`.
+    base: usize,
+    /// Arena byte length (`READ_ARENA` or `ARENA`).
+    size: u64,
+    /// Count of pages currently mapped in `Memory::pages` pointing into this arena.
+    live_pages: usize,
+    /// Free page host CPU addresses inside this arena.
+    free: Vec<usize>,
+    /// True once empty and replaced in `Memory::copies` by the shared 4 KiB null UAV.
+    retired: bool,
+}
+
+/// Drops a retired arena's `Shadow` (freeing VRAM + staging) and then releases its
+/// `VirtualAlloc2` CPU backing once all GPU flights and `bury_lag()` have completed.
+struct RetiredArena {
+    shadow: Option<Arc<Shadow>>,
+    cpu_base: usize,
+}
+
+// SAFETY: `Arc<Shadow>` is `Send` and `cpu_base` is owned exclusively by this retirement record.
+unsafe impl Send for RetiredArena {}
+
+impl Drop for RetiredArena {
+    fn drop(&mut self) {
+        if let Some(shadow) = self.shadow.take()
+            && let Ok(owned) = Arc::try_unwrap(shadow)
+        {
+            drop(owned);
+            if self.cpu_base != 0 {
+                use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+                // SAFETY: `cpu_base` came from `crate::upload::reserve` and no `Shadow`
+                // or GPU command list references it anymore.
+                unsafe {
+                    VirtualFree(self.cpu_base as *mut _, 0, MEM_RELEASE);
+                }
+            }
+        }
+    }
 }
 
 /// A packed structure the builder came to.
@@ -147,12 +236,25 @@ struct Memory {
     /// The CPU's entries (number, offset), and the copy shaders read.
     directory: (*mut u32, Arc<Shadow>),
     faults: (ID3D12Resource, *mut u32, u64),
-    /// Copy `n` is `copies[n - 1]`.
+    /// Copy `n` is `copies[n - 1]`. Retired arena slots are replaced with `null_copy`.
     copies: Vec<Arc<Shadow>>,
-    /// Places of title buffers' copies among `copies`.
-    numbers: HashMap<usize, usize>,
-    /// Arenas: place in `copies`, address.
-    arenas: Vec<(usize, usize)>,
+    /// Shadow IDs are unique for the lifetime of a backing, including after
+    /// the guest reuses its address.
+    numbers: HashMap<u64, usize>,
+    /// Backing arenas (active and retired).
+    arenas: Vec<ArenaInfo>,
+    /// Indices in `copies` that have been retired to the shared 4 KiB null UAV.
+    retired_copies: std::collections::HashSet<usize>,
+    /// Shared 4 KiB null UAV `Shadow` substituting for retired empty arena slots.
+    null_copy: Option<Arc<Shadow>>,
+    /// Empty arena shadows waiting for `Arc::strong_count == 1` before `host::retire_vram`.
+    draining_arenas: Vec<(Arc<Shadow>, usize, u64)>,
+    /// Total free pages across all non-retired arenas.
+    free_pages: usize,
+    /// Whether any `Use::Builds` dispatch has been seen (switches new arenas from 4 MiB to 16 MiB).
+    saw_builds: bool,
+    /// Last frame on which incremental upper-arena compaction ran.
+    last_compact_frame: u64,
     /// By title page.
     pages: HashMap<u64, Held>,
     /// Their numbers in the order they came, and where the sweep is.
@@ -165,15 +267,13 @@ struct Memory {
     /// Their addresses in the order they came, and where the sweep is.
     packed_order: Vec<u64>,
     packed_sweep: usize,
-    /// Places of pages that are free: the copy, the address in the arena.
-    free: Vec<(usize, usize)>,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
-    /// Pages taken from faults.
+    /// Pages taken from faults (lifetime total, for telemetry).
     faulted: usize,
-    /// Per host view heap (by address): the first slot of its run, and how
-    /// many copies have their view there.
-    heaps: HashMap<usize, (u32, u32)>,
+    /// Currently resident arena pages mapped via `take_faults` (bounded by `faults_all_limit()`
+    /// with LRU eviction of cold unpinned pages).
+    live_faulted: usize,
     /// The frame the faults were last read in.
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
@@ -217,6 +317,9 @@ pub(crate) struct Ready {
     pub(crate) faults: u64,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
+    /// Last numbered copy this draw prepared. Other recording threads can
+    /// subsequently add mappings to the same directory.
+    pub(crate) count: u32,
 }
 
 impl Memory {
@@ -240,6 +343,12 @@ impl Memory {
             copies: Vec::new(),
             numbers: HashMap::new(),
             arenas: Vec::new(),
+            retired_copies: Default::default(),
+            null_copy: None,
+            draining_arenas: Vec::new(),
+            free_pages: 0,
+            saw_builds: false,
+            last_compact_frame: 0,
             pages: HashMap::new(),
             order: Vec::new(),
             sweep: 0,
@@ -247,10 +356,9 @@ impl Memory {
             packed: HashMap::new(),
             packed_order: Vec::new(),
             packed_sweep: 0,
-            free: Vec::new(),
             open: Default::default(),
             faulted: 0,
-            heaps: HashMap::new(),
+            live_faulted: 0,
             frame: u64::MAX,
             refused: Default::default(),
             stats: Stats::default(),
@@ -296,15 +404,17 @@ impl Memory {
         ours
     }
 
-    /// Gives a copy a number, if one is left.
+    /// Assigns a stable one-based copy number, keeping earlier numbers valid
+    /// for previously recorded command lists.
     fn number(&mut self, shadow: Arc<Shadow>) -> Option<usize> {
-        let key = Arc::as_ptr(&shadow) as usize;
+        let key = shadow.id();
         if let Some(&n) = self.numbers.get(&key) {
             return Some(n);
         }
-        if self.copies.len() >= COPIES as usize {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(COPIES, "title memory by address: no number left for another copy; its pages read zeros"));
+        // Directory stores a one-based index in the low 31 bits (bit 31 is
+        // MEMORY_READ_ONLY, 0 is the null view).
+        let next = u32::try_from(self.copies.len()).ok()?.checked_add(1)?;
+        if next & MEMORY_READ_ONLY != 0 {
             return None;
         }
         // SAFETY: a live buffer.
@@ -318,9 +428,34 @@ impl Memory {
         Some(n)
     }
 
+    /// Clears a stale directory entry pointing at a destroyed/unmapped title
+    /// buffer (`Shadow::is_dead`) so a newly streamed allocation (such as a
+    /// packed BVH4) reusing those guest virtual pages never hits read-only
+    /// zombie buffer data.
+    fn evict_dead_copy(&mut self, page: u64) -> bool {
+        if page >= u64::from(MEMORY_PAGES) || self.pages.contains_key(&page) {
+            return false;
+        }
+        let Some(n) = self.copy_of(page) else {
+            return false;
+        };
+        if self.copies.get(n).is_some_and(|s| s.is_dead()) {
+            let entry = self.entry(page);
+            // SAFETY: an entry of the directory, under the mutex.
+            unsafe {
+                entry.write_volatile(0);
+                entry.add(1).write_volatile(0);
+            }
+            crate::watch::wrote(entry as usize, 8);
+            return true;
+        }
+        false
+    }
+
     /// Gives `page` a place, if it has none and the memory is the title's;
     /// whether it has one then.
     fn map(&mut self, page: u64) -> bool {
+        self.evict_dead_copy(page);
         if self.copy_of(page).is_some() {
             return true;
         }
@@ -332,28 +467,42 @@ impl Memory {
             let Some(shadow) = crate::shadow::find(start, PAGE) else {
                 return false;
             };
-            let fresh = !self.numbers.contains_key(&(Arc::as_ptr(&shadow) as usize));
+            let fresh = !self.numbers.contains_key(&shadow.id());
             let Some(n) = self.number(shadow.clone()) else {
                 return false;
             };
             // Every page the copy holds whole, not only the one asked for.
             // shortcut: a page of a title buffer inside this one that has a
             // copy of its own is given this copy too.
+            let is_open = self.open.contains(&n);
             if fresh {
                 let (first, len) = shadow.span();
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    let entry = self.entry(at / PAGE);
+                    let p = at / PAGE;
+                    self.evict_dead_copy(p);
+                    let entry = self.entry(p);
                     // SAFETY: an entry of the directory.
                     if unsafe { entry.read() } == 0 {
-                        close(entry, n, at - first);
+                        if is_open {
+                            fill(entry, n, at - first);
+                        } else {
+                            close(entry, n, at - first);
+                        }
+                        crate::watch::wrote(entry as usize, 8);
                     }
                     at += PAGE;
                 }
             }
+            let entry = self.entry(page);
             // SAFETY: as above.
-            if unsafe { self.entry(page).read() } == 0 {
-                close(self.entry(page), n, start - shadow.span().0);
+            if unsafe { entry.read() } == 0 {
+                if is_open {
+                    fill(entry, n, start - shadow.span().0);
+                } else {
+                    close(entry, n, start - shadow.span().0);
+                }
+                crate::watch::wrote(entry as usize, 8);
             }
             return true;
         }
@@ -374,39 +523,394 @@ impl Memory {
             ONCE.call_once(|| tracing::warn!(MOST, "title memory by address: no more pages are taken; others read zeros"));
             return false;
         }
-        if let Some((copy, at)) = self.free.pop() {
+        if let Some((copy, at)) = self.pop_free_page() {
             self.hold(page, at, copy);
             return true;
         }
-        if !self.another() {
+        let bytes = next_arena_bytes(self.saw_builds);
+        if !self.another(bytes) {
             return false;
         }
-        let Some((copy, at)) = self.free.pop() else {
+        let Some((copy, at)) = self.pop_free_page() else {
             return false;
         };
         self.hold(page, at, copy);
         true
     }
 
-    /// Another arena's pages.
-    fn another(&mut self) -> bool {
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
+    /// Pops a free page from the lowest-indexed active arena so upper arenas drain
+    /// and can be reclaimed when empty.
+    fn pop_free_page(&mut self) -> Option<(usize, usize)> {
+        for arena in &mut self.arenas {
+            if !arena.retired
+                && let Some(at) = arena.free.pop()
+            {
+                arena.live_pages += 1;
+                self.free_pages = self.free_pages.saturating_sub(1);
+                return Some((arena.copy, at));
+            }
+        }
+        None
+    }
+
+    /// Returns a page to its owning arena and clears its directory entry.
+    fn release_page(&mut self, page: u64) -> bool {
+        let Some(held) = self.pages.remove(&page) else {
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        if held.faulted {
+            self.live_faulted = self.live_faulted.saturating_sub(1);
+        }
+        if let Some(arena) = self.arenas.iter_mut().find(|a| a.copy == held.copy) {
+            arena.live_pages = arena.live_pages.saturating_sub(1);
+            if !arena.retired {
+                arena.free.push(held.at);
+                self.free_pages += 1;
+            }
+        }
+        // SAFETY: an entry of the directory, under the mutex.
+        unsafe { self.entry(page).write_volatile(0) };
+        crate::watch::wrote(self.entry(page) as usize, 8);
+        true
+    }
+
+    /// Lazily allocates the single shared 4 KiB null UAV shadow used to replace
+    /// retired empty arenas in `copies` so descriptor slots remain valid.
+    fn ensure_null_copy(&mut self) -> Option<Arc<Shadow>> {
+        if let Some(null) = &self.null_copy {
+            return Some(null.clone());
+        }
+        let at = crate::upload::reserve(NULL_COPY_BYTES as usize)?;
+        let Some(shadow) = crate::shadow::by_address(at as u64, NULL_COPY_BYTES) else {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: freshly reserved and unused.
+            unsafe {
+                VirtualFree(at as *mut _, 0, MEM_RELEASE);
+            }
+            return None;
+        };
+        crate::host::name(&shadow.buffer, || "title memory by address: retired arena null uav".into());
+        self.null_copy = Some(shadow.clone());
+        Some(shadow)
+    }
+
+    /// Retires empty arenas (keeping at most `keep_spare` warm empty arenas),
+    /// replacing their `copies[n]` entry with the shared 4 KiB null UAV.
+    /// Any ready-to-retire arena backings are collected into `to_retire` so the
+    /// caller can hand them to `host::retire_vram` strictly outside `MEMORY` (`ST-8`).
+    fn reclaim_empty_arenas(&mut self, keep_spare: usize, to_retire: &mut Vec<(RetiredArena, u64)>) -> usize {
+        let empty_indices: Vec<usize> = self
+            .arenas
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, a)| (!a.retired && a.live_pages == 0).then_some(idx))
+            .collect();
+        if empty_indices.len() <= keep_spare {
+            self.drain_retired_arenas(to_retire);
+            return 0;
+        }
+        let Some(null_shadow) = self.ensure_null_copy() else {
+            return 0;
+        };
+        let mut retired = 0usize;
+        for &idx in &empty_indices[keep_spare..] {
+            let copy = self.arenas[idx].copy;
+            let base = self.arenas[idx].base;
+            let size = self.arenas[idx].size;
+            let freed_slots = self.arenas[idx].free.len();
+            self.arenas[idx].free.clear();
+            self.arenas[idx].retired = true;
+            self.free_pages = self.free_pages.saturating_sub(freed_slots);
+            self.retired_copies.insert(copy);
+            if let Some(slot) = self.copies.get_mut(copy) {
+                let old = std::mem::replace(slot, null_shadow.clone());
+                self.numbers.remove(&old.id());
+                self.draining_arenas.push((old, base, size));
+            }
+            retired += 1;
+        }
+        self.drain_retired_arenas(to_retire);
+        retired
+    }
+
+    /// Collects any draining empty arena whose `Arc<Shadow>` is no longer held by any
+    /// command list into `to_retire` for fence-safe async VRAM + RAM release outside locks.
+    fn drain_retired_arenas(&mut self, to_retire: &mut Vec<(RetiredArena, u64)>) {
+        let mut i = 0;
+        while i < self.draining_arenas.len() {
+            if Arc::strong_count(&self.draining_arenas[i].0) == 1 {
+                let (shadow, cpu_base, size) = self.draining_arenas.swap_remove(i);
+                to_retire.push((
+                    RetiredArena {
+                        shadow: Some(shadow),
+                        cpu_base,
+                    },
+                    size,
+                ));
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Releases rehydrated BVH4 arena pages covering `[dest_va, dest_va + size)` and
+    /// reclaims completely empty arenas (keeping at most `usize::from(self.saw_builds)` spare).
+    fn release_extracted_range(&mut self, dest_va: u64, size: u64, to_retire: &mut Vec<(RetiredArena, u64)>) -> usize {
+        if dest_va == 0 || size == 0 {
+            return 0;
+        }
+        let mut release_len = size;
+        if let Some(packed) = self.packed.remove(&dest_va) {
+            release_len = release_len.max(packed.len);
+            let p_first = dest_va / PAGE;
+            let p_last = (dest_va.saturating_add(packed.len) - 1) / PAGE;
+            for page in p_first..=p_last {
+                if let Some(held) = self.pages.get_mut(&page) {
+                    held.owners = held.owners.saturating_sub(1);
+                }
+            }
+            self.stats.gone += 1;
+        }
+        let first = dest_va / PAGE;
+        let last = (dest_va.saturating_add(release_len) - 1) / PAGE;
+        let mut released_any = false;
+        for page in first..=last {
+            let can_release = match self.pages.get_mut(&page) {
+                Some(held) => {
+                    held.pinned = held.pinned.saturating_sub(1);
+                    held.owners == 0 && held.pinned == 0
+                }
+                None => false,
+            };
+            if can_release && self.release_page(page) {
+                released_any = true;
+            }
+        }
+        if released_any {
+            self.reclaim_empty_arenas(usize::from(self.saw_builds), to_retire)
+        } else {
+            self.drain_retired_arenas(to_retire);
+            0
+        }
+    }
+
+    /// Incrementally compacts sparse upper arenas (`idx >= 1`, occupancy `< 50%`) into
+    /// free slots in strictly lower active arenas (`0..idx`) when no page in the upper
+    /// arena is pinned and lower arenas can absorb every live page.
+    ///
+    /// Copies exact 64 KiB page contents in both CPU backing (`upload::reserve` + `resend`)
+    /// and GPU backing (via `CopyBufferRegion` on `list` when provided), atomically updates
+    /// directory entries, and calls [`Self::reclaim_empty_arenas`] so emptied upper arenas
+    /// are retired to the shared 4 KiB null UAV and freed via `host::retire_vram` outside locks.
+    fn compact_sparse_arenas(
+        &mut self,
+        list: Option<&HostList>,
+        to_retire: &mut Vec<(RetiredArena, u64)>,
+    ) -> usize {
+        if self.arenas.len() < 2 {
+            return 0;
+        }
+        let mut total_moved = 0usize;
+        let mut emptied_any = false;
+        for idx in (1..self.arenas.len()).rev() {
+            let (src_copy, src_base, src_size, live_pages, retired) = {
+                let a = &self.arenas[idx];
+                (a.copy, a.base, a.size, a.live_pages, a.retired)
+            };
+            if retired || live_pages == 0 {
+                continue;
+            }
+            let cap = (src_size / PAGE) as usize;
+            if cap == 0 || live_pages.saturating_mul(100) >= cap.saturating_mul(COMPACT_MAX_OCCUPANCY_PCT) {
+                continue;
+            }
+            let lower_free: usize = self.arenas[..idx]
+                .iter()
+                .filter(|a| !a.retired)
+                .map(|a| a.free.len())
+                .sum();
+            if lower_free < live_pages {
+                continue;
+            }
+            let mut pages_to_move: Vec<u64> = Vec::with_capacity(live_pages);
+            let mut has_pinned = false;
+            for (&page, held) in &self.pages {
+                if held.copy == src_copy {
+                    if held.pinned > 0 {
+                        has_pinned = true;
+                        break;
+                    }
+                    pages_to_move.push(page);
+                }
+            }
+            if has_pinned || pages_to_move.is_empty() || pages_to_move.len() > lower_free {
+                continue;
+            }
+            // Move every live page from arena `idx` into strictly lower active arenas `0..idx`.
+            let mut gpu_copies: Vec<(u64, usize, u64)> = Vec::with_capacity(pages_to_move.len());
+            let mut dst_copies_touched: Vec<usize> = Vec::new();
+            for page in pages_to_move {
+                let Some((dst_copy, dst_at, dst_base)) = self.pop_free_page_below(idx) else {
+                    break;
+                };
+                let Some(held) = self.pages.get_mut(&page) else {
+                    // Should not happen; return popped slot.
+                    if let Some(a) = self.arenas[..idx].iter_mut().find(|a| a.copy == dst_copy) {
+                        a.live_pages = a.live_pages.saturating_sub(1);
+                        a.free.push(dst_at);
+                        self.free_pages += 1;
+                    }
+                    continue;
+                };
+                let src_at = held.at;
+                let src_off = (src_at - src_base) as u64;
+                let dst_off = (dst_at - dst_base) as u64;
+                // SAFETY: both `src_at` and `dst_at` are valid, disjoint 64 KiB arena pages
+                // owned by `Memory` under the `MEMORY` mutex.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src_at as *const u8, dst_at as *mut u8, PAGE as usize);
+                }
+                crate::watch::wrote(dst_at, PAGE as usize);
+                self.copies[dst_copy].resend(dst_off as usize, dst_off as usize + PAGE as usize);
+                held.copy = dst_copy;
+                held.at = dst_at;
+                self.arenas[idx].live_pages = self.arenas[idx].live_pages.saturating_sub(1);
+                self.arenas[idx].free.push(src_at);
+                self.free_pages += 1;
+                // Atomically update directory entry (offset first, then copy number) so shaders
+                // see the relocated page consistently.
+                let dir_off = dst_at as u64 - self.copies[dst_copy].span().0;
+                let entry = self.entry(page);
+                fill(entry, dst_copy, dir_off);
+                crate::watch::wrote(entry as usize, 8);
+                gpu_copies.push((src_off, dst_copy, dst_off));
+                if !dst_copies_touched.contains(&dst_copy) {
+                    dst_copies_touched.push(dst_copy);
+                }
+                total_moved += 1;
+            }
+            if let Some(list) = list
+                && !gpu_copies.is_empty()
+            {
+                let src_shadow = self.copies[src_copy].clone();
+                let mut pre_barriers = Vec::with_capacity(1 + dst_copies_touched.len());
+                let mut post_barriers = Vec::with_capacity(1 + dst_copies_touched.len());
+                pre_barriers.push(arena_transition(
+                    &src_shadow.buffer,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ));
+                post_barriers.push(arena_transition(
+                    &src_shadow.buffer,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+                list.keep_shadow(src_shadow.clone());
+                for &dc in &dst_copies_touched {
+                    let dst_shadow = self.copies[dc].clone();
+                    pre_barriers.push(arena_transition(
+                        &dst_shadow.buffer,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    ));
+                    post_barriers.push(arena_transition(
+                        &dst_shadow.buffer,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    ));
+                    list.keep_shadow(dst_shadow);
+                }
+                // SAFETY: open command list; src and dst are strictly disjoint arenas kept alive
+                // on `list` and start/end in `COMMON`.
+                list.note_gpu_work();
+                unsafe {
+                    list.list.ResourceBarrier(&pre_barriers);
+                    for &(src_off, dc, dst_off) in &gpu_copies {
+                        list.list.CopyBufferRegion(
+                            &self.copies[dc].buffer,
+                            dst_off,
+                            &src_shadow.buffer,
+                            src_off,
+                            PAGE,
+                        );
+                    }
+                    list.list.ResourceBarrier(&post_barriers);
+                }
+            }
+            if self.arenas[idx].live_pages == 0 {
+                emptied_any = true;
+            }
+        }
+        if emptied_any {
+            self.reclaim_empty_arenas(0, to_retire);
+        } else {
+            self.drain_retired_arenas(to_retire);
+        }
+        total_moved
+    }
+
+    /// Pops a free page from the lowest-indexed non-retired arena strictly below `upper_idx`.
+    fn pop_free_page_below(&mut self, upper_idx: usize) -> Option<(usize, usize, usize)> {
+        for arena in &mut self.arenas[..upper_idx] {
+            if !arena.retired
+                && let Some(at) = arena.free.pop()
+            {
+                arena.live_pages += 1;
+                self.free_pages = self.free_pages.saturating_sub(1);
+                return Some((arena.copy, at, arena.base));
+            }
+        }
+        None
+    }
+
+    /// Another arena's pages (`READ_ARENA` = 4 MiB for read-only workloads, `ARENA` = 16 MiB for builds).
+    fn another(&mut self, bytes: u64) -> bool {
+        let Some(at) = crate::upload::reserve(bytes as usize) else {
             return false;
         };
-        self.arenas.push((n, at));
-        // The lowest first.
-        self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
+        let Some(n) = crate::shadow::by_address(at as u64, bytes).and_then(|s| self.number(s)) else {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: freshly reserved and failed to create shadow.
+            unsafe {
+                VirtualFree(at as *mut _, 0, MEM_RELEASE);
+            }
+            return false;
+        };
+        let page_count = (bytes / PAGE) as usize;
+        // Lowest address popped first.
+        let free: Vec<usize> = (0..page_count).rev().map(|i| at + i * PAGE as usize).collect();
+        self.free_pages += free.len();
+        self.arenas.push(ArenaInfo {
+            copy: n,
+            base: at,
+            size: bytes,
+            live_pages: 0,
+            free,
+            retired: false,
+        });
         true
     }
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
-        self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
+        self.pages.insert(
+            page,
+            Held {
+                at,
+                copy,
+                taken: 0,
+                looked: u64::MAX,
+                born: self.frame,
+                owners: 0,
+                theirs: false,
+                pinned: 0,
+                faulted: false,
+            },
+        );
         self.order.push(page);
-        fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        let entry = self.entry(page);
+        fill(entry, copy, at as u64 - self.copies[copy].span().0);
+        crate::watch::wrote(entry as usize, 8);
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -414,13 +918,15 @@ impl Memory {
     fn gone(&mut self, address: u64) {
         let Some(packed) = self.packed.remove(&address) else { return };
         for page in address / PAGE..=(address + packed.len - 1) / PAGE {
-            let Some(held) = self.pages.get_mut(&page) else { continue };
-            held.owners = held.owners.saturating_sub(1);
-            if held.owners == 0 && held.theirs {
-                self.free.push((held.copy, held.at));
-                self.pages.remove(&page);
-                // SAFETY: an entry of the directory, under the mutex.
-                unsafe { self.entry(page).write_volatile(0) };
+            let release = match self.pages.get_mut(&page) {
+                Some(held) => {
+                    held.owners = held.owners.saturating_sub(1);
+                    held.owners == 0 && held.theirs && held.pinned == 0
+                }
+                None => false,
+            };
+            if release {
+                self.release_page(page);
             }
         }
         self.stats.gone += 1;
@@ -435,54 +941,93 @@ impl Memory {
         }
     }
 
-    /// Looks at some of the pages and packed structures again.
-    fn look_again(&mut self) {
+    /// Looks at some of the pages and packed structures again, reclaiming
+    /// unowned, unpinned pages whose guest memory is unmapped (after an idle
+    /// grace window) or expired under ephemeral DXR mode, and retiring empty
+    /// arenas.
+    fn look_again(&mut self, to_retire: &mut Vec<(RetiredArena, u64)>) {
+        let ephemeral = ephemeral_release_allowed();
+        let mut released_any = false;
         for _ in 0..self.order.len().div_ceil(SWEEP) {
+            if self.order.is_empty() {
+                break;
+            }
             self.sweep = (self.sweep + 1) % self.order.len();
             let page = self.order[self.sweep];
-            if self.pages.contains_key(&page) {
-                self.bring(page, page + 1);
+            if let Some(held) = self.pages.get(&page) {
+                let unowned_unpinned = held.owners == 0 && held.pinned == 0;
+                let stale_ephemeral = ephemeral
+                    && unowned_unpinned
+                    && self.frame != u64::MAX
+                    && self.frame.saturating_sub(held.born) > STALE_EXTRACTED_FRAMES;
+                let stale_unmapped = !stale_ephemeral
+                    && unowned_unpinned
+                    && self.frame != u64::MAX
+                    && self.frame.saturating_sub(held.last_touch_frame()) >= UNMAPPED_PAGE_IDLE_FRAMES
+                    && !crate::texture::committed((page * PAGE) as *const u8, PAGE as usize);
+                if stale_ephemeral || stale_unmapped {
+                    self.release_page(page);
+                    self.order.swap_remove(self.sweep);
+                    released_any = true;
+                } else {
+                    self.bring(page, page + 1);
+                }
             } else {
                 self.order.swap_remove(self.sweep);
-                if self.order.is_empty() {
-                    break;
-                }
             }
         }
         for _ in 0..self.packed_order.len().div_ceil(SWEEP) {
+            if self.packed_order.is_empty() {
+                break;
+            }
             self.packed_sweep = (self.packed_sweep + 1) % self.packed_order.len();
             let address = self.packed_order[self.packed_sweep];
             if !self.packed.contains_key(&address) {
                 self.packed_order.swap_remove(self.packed_sweep);
-                if self.packed_order.is_empty() {
-                    break;
-                }
             } else if !self.there(address) {
                 self.gone(address);
+                released_any = true;
             }
+        }
+        if released_any {
+            self.reclaim_empty_arenas(usize::from(self.saw_builds), to_retire);
+        } else {
+            self.drain_retired_arenas(to_retire);
         }
     }
 
     /// A dispatch of the builder was given `address` to write: if it is in a
     /// title buffer's copy, stores by address reach that from here on.
     fn opens(&mut self, address: u64) {
-        let Some(n) = self.map(address / PAGE).then(|| self.copy_of(address / PAGE)).flatten() else {
+        let target_page = address / PAGE;
+        let Some(n) = self.map(target_page).then(|| self.copy_of(target_page)).flatten() else {
             return;
         };
-        if self.pages.contains_key(&(address / PAGE)) || !self.open.insert(n) {
+        if self.pages.contains_key(&target_page) {
             return;
         }
-        // (Its pages hold what the CPU writes beside the builder's scratch.)
-        self.copies[n].keep_stores();
+        let newly_opened = self.open.insert(n);
+        // SAFETY: an entry of the directory, under the mutex.
+        let still_closed = (unsafe { self.entry(target_page).read() } & MEMORY_READ_ONLY) != 0;
+        if !newly_opened && !still_closed {
+            return;
+        }
+        if newly_opened {
+            // (Its pages hold what the CPU writes beside the builder's scratch.)
+            self.copies[n].keep_stores();
+            let (first, len) = self.copies[n].span();
+            tracing::info!(
+                start = format_args!("{first:#x}"),
+                len,
+                "title memory by address: the structure builder may store in a title buffer"
+            );
+        }
         let (first, len) = self.copies[n].span();
-        tracing::info!(
-            start = format_args!("{first:#x}"),
-            len,
-            "title memory by address: the structure builder may store in a title buffer"
-        );
-        for page in first.div_ceil(PAGE)..(first + len) / PAGE {
-            if self.copy_of(page) == Some(n) {
-                fill(self.entry(page), n, page * PAGE - first);
+        for page in first / PAGE..(first + len) / PAGE {
+            if self.copy_of(page) == Some(n) && page * PAGE >= first {
+                let entry = self.entry(page);
+                fill(entry, n, page * PAGE - first);
+                crate::watch::wrote(entry as usize, 8);
             }
         }
     }
@@ -530,13 +1075,19 @@ impl Memory {
             let shadow = &self.copies[held.copy];
             let base = held.at - shadow.span().0 as usize;
             let mut title = [0u8; PIECE];
+            let mut page_changed = 0usize;
             for piece in (0..PAGE as usize).step_by(PIECE) {
                 let from = (page * PAGE) as usize + piece;
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
                 // SAFETY: a page of an arena of ours, under the mutex.
                 let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
-                self.stats.changed += merge(&title, ours, never) as u64 * 4;
+                let c = merge(&title, ours, never);
+                page_changed += c;
+                self.stats.changed += c as u64 * 4;
+            }
+            if never || page_changed > 0 {
+                crate::watch::wrote(held.at, PAGE as usize);
             }
             if never {
                 shadow.resend(base, base + PAGE as usize);
@@ -591,6 +1142,7 @@ impl Memory {
             self.packed.insert(address, Packed { frame: self.frame, len, header });
             self.packed_order.push(address);
             for page in page..=last {
+                self.evict_dead_copy(page);
                 let new = self.copy_of(page).is_none();
                 if new && !self.place(page) {
                     continue;
@@ -603,9 +1155,26 @@ impl Memory {
             self.stats.packed_bytes += len;
         }
         for page in page..=last {
+            self.evict_dead_copy(page);
+            if self.copy_of(page).is_none() {
+                let _ = self.place(page);
+            }
             let from = address.max(page * PAGE) - page * PAGE;
             let to = (address + len).min((page + 1) * PAGE) - page * PAGE;
-            self.take(page, from as usize, to as usize, true);
+            if self.pages.contains_key(&page) {
+                self.take(page, from as usize, to as usize, true);
+            } else if let Some(n) = self.copy_of(page) {
+                // Live title buffer overlapping a packed BVH4: ensure stores can reach it
+                // and resend the compressed bytes from title memory.
+                self.opens(page * PAGE);
+                let shadow = &self.copies[n];
+                let (s_start, s_len) = shadow.span();
+                let abs_from = page * PAGE + from;
+                let abs_to = page * PAGE + to;
+                if abs_from >= s_start && abs_to <= s_start.saturating_add(s_len) {
+                    shadow.resend((abs_from - s_start) as usize, (abs_to - s_start) as usize);
+                }
+            }
         }
         self.stats.packed += 1;
     }
@@ -621,7 +1190,7 @@ impl Memory {
         {
             return false;
         }
-        let Some((copy, at)) = self.free.pop() else {
+        let Some((copy, at)) = self.pop_free_page() else {
             return false;
         };
         self.hold(page, at, copy);
@@ -655,6 +1224,33 @@ impl Memory {
         }
     }
 
+    /// Safely LRU-evicts the oldest cold unpinned, unowned fault-mapped arena page
+    /// so `take_faults` reclaims cold pages instead of refusing new faults with `made=0`.
+    fn evict_cold_faulted_page(&mut self) -> bool {
+        let frame = self.frame;
+        let victim = self
+            .pages
+            .iter()
+            .filter_map(|(&page, held)| {
+                if !held.faulted || held.owners != 0 || held.pinned != 0 {
+                    return None;
+                }
+                let last = held.last_touch_frame();
+                (frame.saturating_sub(last) >= COLD_FAULT_AGE_FRAMES).then_some((last, page))
+            })
+            .min_by_key(|&(last, page)| (last, page))
+            .map(|(_, page)| page);
+        victim.is_some_and(|p| self.release_page(p))
+    }
+
+    /// Ensures `self.live_faulted < limit`, LRU-evicting one cold faulted page if needed.
+    fn ensure_fault_capacity(&mut self, limit: usize) -> bool {
+        if self.live_faulted < limit {
+            return true;
+        }
+        self.evict_cold_faulted_page() && self.live_faulted < limit
+    }
+
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
         let mut pages = Vec::new();
@@ -674,9 +1270,20 @@ impl Memory {
             return;
         }
         pages.sort_unstable();
+        let limit = faults_all_limit();
         let mut made = 0;
         for &page in &pages {
-            if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
+            if made >= FAULTS || self.copy_of(page).is_some() {
+                continue;
+            }
+            if !self.ensure_fault_capacity(limit) {
+                continue;
+            }
+            if self.map(page) {
+                if let Some(held) = self.pages.get_mut(&page) {
+                    held.faulted = true;
+                    self.live_faulted += 1;
+                }
                 made += 1;
                 self.faulted += 1;
                 self.bring(page, page + 1);
@@ -741,12 +1348,15 @@ impl Memory {
         }
     }
 
-    /// Every copy is brought up to date when `list` is submitted, after what
-    /// it deferred so far (once until a copy of the title's intervenes).
-    fn bring_up(&self, list: &HostList) {
+    /// Every addressable copy is brought up to date when `list` is submitted,
+    /// after what it deferred so far (once until a copy of the title's intervenes).
+    fn bring_up(&self, list: &HostList, count: usize) {
         let (start, len) = self.directory.1.span();
         self.directory.1.refresh(list, start, len);
-        for shadow in &self.copies {
+        for (n, shadow) in self.copies[..count.min(self.copies.len())].iter().enumerate() {
+            if self.retired_copies.contains(&n) {
+                continue;
+            }
             let (start, len) = shadow.span();
             shadow.refresh(list, start, len);
         }
@@ -761,6 +1371,7 @@ impl Memory {
         }
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
+        let active_arenas = self.arenas.iter().filter(|a| !a.retired).count();
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
@@ -768,7 +1379,7 @@ impl Memory {
              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
-            self.arenas.len(),
+            active_arenas,
             self.copies.len(),
             s.uses[0] as f64 / frames,
             s.uses[1] as f64 / frames,
@@ -903,17 +1514,28 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
+    let mut to_retire: Vec<(RetiredArena, u64)> = Vec::new();
+    let result = {
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = Memory::new();
     }
-    let m = guard.as_mut()?;
+    let Some(m) = guard.as_mut() else {
+        return None;
+    };
     let frame = crate::frame::current();
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
-        m.look_again();
+        m.look_again(&mut to_retire);
+        if m.frame.saturating_sub(m.last_compact_frame) >= COMPACT_INTERVAL_FRAMES {
+            m.last_compact_frame = frame;
+            if m.compact_sparse_arenas(Some(list), &mut to_retire) > 0 {
+                let (d_start, d_len) = m.directory.1.span();
+                m.directory.1.refresh(list, d_start, d_len);
+            }
+        }
         m.report();
         #[cfg(feature = "diagnostics")]
         m.trace.look(frame);
@@ -923,10 +1545,13 @@ pub(crate) fn ready(
         m.trace.dispatch(frame, list, addresses, written, constants, threads);
     }
     let builds = use_ != Use::Reads;
+    if builds {
+        m.saw_builds = true;
+    }
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    while builds && m.free_pages < SPARE && m.pages.len() + m.free_pages < MOST && m.another(ARENA) {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
@@ -968,13 +1593,24 @@ pub(crate) fn ready(
             // list is submitted ([`Memory::land`]).
             if let Some((len, _)) = m.packed_at(at) {
                 packed = true;
+                let is_written = written.contains(&at);
                 for page in at / PAGE..=(at + len - 1) / PAGE {
+                    m.evict_dead_copy(page);
                     let new = m.copy_of(page).is_none();
-                    if m.map(page)
-                        && new
-                        && let Some(held) = m.pages.get_mut(&page)
-                    {
-                        held.theirs = true;
+                    if m.map(page) {
+                        if new && let Some(held) = m.pages.get_mut(&page) {
+                            held.theirs = true;
+                        } else if !m.pages.contains_key(&page) && let Some(n) = m.copy_of(page) {
+                            if is_written {
+                                m.opens(page * PAGE);
+                            }
+                            let shadow = m.copies[n].clone();
+                            let from = at.max(page * PAGE);
+                            let to = (at + len).min((page + 1) * PAGE);
+                            if to > from {
+                                shadow.refresh(list, from, to - from);
+                            }
+                        }
                     }
                 }
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
@@ -984,7 +1620,16 @@ pub(crate) fn ready(
                     m.land(at);
                 }
             });
-            m.bring_up(list);
+            // Keep enough free arena pages pre-allocated before `bring_up` so
+            // `Memory::land(at)` at submission time never runs out of free pages
+            // mid-batch when a newly streamed packed BVH4 spans multiple pages.
+            while m.free_pages < 512 && m.pages.len() + m.free_pages < MOST {
+                let bytes = next_arena_bytes(true);
+                if !m.another(bytes) {
+                    break;
+                }
+            }
+            m.bring_up(list, m.copies.len());
         }
         if builds && written.contains(&at) && list.first_use(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
             if let Some((start, len)) = crate::shadow::in_buffer(at, 1)
@@ -1025,24 +1670,7 @@ pub(crate) fn ready(
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
-    let key = std::ptr::from_ref(heap) as usize;
-    let (base, made) = match m.heaps.get(&key) {
-        Some(&run) => run,
-        None => {
-            // Held for the heap's life: not given back with a list's slots.
-            let base = heap.dynamic(COPIES + 1)?;
-            // Every slot of the run: a number shows no view of another kind.
-            for n in 0..=COPIES {
-                heap.null_raw_uav_at(base + n);
-            }
-            (base, 0)
-        }
-    };
-    for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
-        let (_, len) = shadow.span();
-        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
-    }
-    m.heaps.insert(key, (base, m.copies.len() as u32));
+    let (base, count) = heap.raw_page_views(&m.copies)?;
     // Every copy by every list that has come to by-address memory, whoever
     // numbered it: an arena another list made while this one was being
     // recorded was brought up to date by that list's submission alone, which
@@ -1050,8 +1678,8 @@ pub(crate) fn ready(
     // written over by the arena's first upload: in frames that stream much in
     // half of them, run light-8).
     let first_read = list.first_use(READ);
-    if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
-        m.bring_up(list);
+    if list.first_use(usize::MAX - (6 << 33) - count as usize) {
+        m.bring_up(list, count as usize);
     }
     if first_read {
         list.keep(&m.faults.0);
@@ -1067,7 +1695,225 @@ pub(crate) fn ready(
         directory: directory.gpu(directory.span().0),
         faults: m.faults.2,
         base,
+        count,
     })
+    };
+    retire_arenas_outside_lock(to_retire);
+    result
+}
+
+/// Retires drained arena backings strictly outside the `MEMORY` mutex (`ST-8`).
+fn retire_arenas_outside_lock(to_retire: Vec<(RetiredArena, u64)>) {
+    for (arena, size) in to_retire {
+        crate::host::retire_vram(arena, size);
+    }
+}
+
+/// Returns the next arena byte size: `4 MiB` for `Use::Reads`-only workloads (RT-Off),
+/// `16 MiB` (`256` × 64 KiB pages) once `Use::Builds` has been seen (`R2-F`).
+fn next_arena_bytes(saw_builds: bool) -> u64 {
+    if saw_builds { ARENA } else { READ_ARENA }
+}
+
+/// Builds a resource transition barrier for arena buffer copies.
+fn arena_transition(
+    buffer: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: non-owning copy valid for the duration of the `ResourceBarrier` call.
+                pResource: unsafe { std::mem::transmute_copy(buffer) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+/// Runs incremental upper-arena compaction on idle/sweep ticks (CPU-backed / unpinned pages).
+#[allow(dead_code)]
+pub(crate) fn compact_idle() -> usize {
+    let mut to_retire = Vec::new();
+    let moved = {
+        let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(m) => m.compact_sparse_arenas(None, &mut to_retire),
+            None => 0,
+        }
+    };
+    retire_arenas_outside_lock(to_retire);
+    moved
+}
+
+/// Periodic 1-Hz idle reclamation (invoked from `resource::let_go_idle`):
+/// reclaims completely empty arenas (`live_pages == 0`, keeping at most 1 warm
+/// spare for builder workloads) and hands drained arena backings to
+/// `host::retire_vram` strictly outside the `MEMORY` mutex (`ST-8`).
+pub(crate) fn let_go_idle() -> usize {
+    let mut to_retire = Vec::new();
+    let retired = {
+        let Ok(mut guard) = MEMORY.try_lock() else {
+            return 0;
+        };
+        let Some(m) = guard.as_mut() else {
+            return 0;
+        };
+        let frame = crate::frame::current();
+        if m.frame == u64::MAX {
+            m.frame = frame;
+        }
+        let keep_spare = usize::from(m.saw_builds);
+        m.reclaim_empty_arenas(keep_spare, &mut to_retire)
+    };
+    retire_arenas_outside_lock(to_retire);
+    retired
+}
+
+/// Pure gate for ephemeral BVH4 rehydration arena reclamation: ONLY permitted when
+/// Native DXR is active with builder suppression and `VICTORY_BVH_BUILDER` is OFF
+/// (`VICTORY_NATIVE_RT=1 && VICTORY_BVH_BUILDER=0`). NEVER runs when software BVH
+/// traversal shaders may still read arenas (`ARCH-10`).
+fn ephemeral_release_gate(native_rt: bool, suppress_builder: bool, bvh_builder_env: bool) -> bool {
+    native_rt && suppress_builder && !bvh_builder_env
+}
+
+fn bvh_builder_active() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+fn ephemeral_release_allowed() -> bool {
+    ephemeral_release_gate(
+        crate::dxr::enabled(),
+        crate::dxr::suppress_builder(),
+        bvh_builder_active(),
+    )
+}
+
+/// Pre-maps any unmapped 64 KiB pages covering `[start_va, start_va + size_bytes)`
+/// into `Memory`'s directory and schedules their upload on `list` before
+/// `EXTRACT_BVH4_HLSL` executes. Already-mapped pages are left untouched so
+/// GPU-rehydrated BVH4 nodes are never overwritten by stale CPU memory.
+pub(crate) fn premap_range(list: &HostList, start_va: u64, size_bytes: u64) -> usize {
+    premap_range_with_write(list, start_va, size_bytes, false)
+}
+
+/// Pre-maps any unmapped 64 KiB pages covering `[start_va, start_va + size_bytes)`
+/// into `Memory`'s directory and schedules their upload on `list`. When `writable`
+/// is true (e.g. a `Rehydrate` destination range), any overlapping live title buffer
+/// is opened for builder stores (`opens`) and refreshed so `LeafRehydration` never
+/// drops writes to read-only shadow pages.
+pub(crate) fn premap_range_with_write(
+    list: &HostList,
+    start_va: u64,
+    size_bytes: u64,
+    writable: bool,
+) -> usize {
+    if start_va == 0 || size_bytes == 0 {
+        return 0;
+    }
+    let mut to_retire = Vec::new();
+    let mapped = {
+        let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Memory::new();
+        }
+        let Some(m) = guard.as_mut() else {
+            return 0;
+        };
+        m.saw_builds = true;
+        let frame = crate::frame::current();
+        if m.frame == u64::MAX {
+            m.frame = frame;
+        }
+        if frame.saturating_sub(m.last_compact_frame) >= COMPACT_INTERVAL_FRAMES {
+            m.last_compact_frame = frame;
+            if m.compact_sparse_arenas(Some(list), &mut to_retire) > 0 {
+                let (d_start, d_len) = m.directory.1.span();
+                m.directory.1.refresh(list, d_start, d_len);
+            }
+        }
+        let clamped = size_bytes.min(PACKED);
+        let first = start_va / PAGE;
+        let last = (start_va.saturating_add(clamped) - 1) / PAGE;
+        let mut mapped = 0usize;
+        let mut touched_dir = false;
+        for page in first..=last {
+            if m.evict_dead_copy(page) {
+                touched_dir = true;
+            }
+            if m.copy_of(page).is_none() {
+                if m.map(page) {
+                    crate::watch::wrote(m.entry(page) as usize, 8);
+                    if m.pages.contains_key(&page) {
+                        m.bring(page, page + 1);
+                    }
+                    mapped += 1;
+                    touched_dir = true;
+                }
+            }
+            if writable && !m.pages.contains_key(&page) && let Some(n) = m.copy_of(page) {
+                m.opens(page * PAGE);
+                let shadow = m.copies[n].clone();
+                let from = start_va.max(page * PAGE);
+                let to = start_va.saturating_add(clamped).min((page + 1) * PAGE);
+                if to > from {
+                    shadow.refresh(list, from, to - from);
+                }
+                touched_dir = true;
+            }
+        }
+        if touched_dir {
+            m.bring_up(list, m.copies.len());
+        }
+        mapped
+    };
+    retire_arenas_outside_lock(to_retire);
+    mapped
+}
+
+/// Pins arena pages covering `[dest_va, dest_va + size)` while a Native DXR
+/// `ExtractStaticBlas` submission is in flight so concurrent completions sharing a
+/// 64 KiB boundary page never free it prematurely.
+pub(crate) fn pin_extracted(dest_va: u64, size: u64) {
+    if dest_va == 0 || size == 0 || !ephemeral_release_allowed() {
+        return;
+    }
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_mut() else { return };
+    let first = dest_va / PAGE;
+    let last = (dest_va.saturating_add(size) - 1) / PAGE;
+    for page in first..=last {
+        if let Some(held) = m.pages.get_mut(&page) {
+            held.pinned = held.pinned.saturating_add(1);
+        }
+    }
+}
+
+/// Releases rehydrated BVH4 arena pages covering `[dest_va, dest_va + size)` once
+/// Native DXR `ExtractStaticBlas` + node readback has completed on the GPU, and
+/// retires completely empty arenas (substituting a shared 4 KiB null UAV in `copies`)
+/// so DXR rehydration stays bounded to 1–2 arenas (`64–128 MiB` instead of `912 MiB`).
+///
+/// Strictly gated on `crate::dxr::enabled() && !bvh_builder_active` (`VICTORY_NATIVE_RT=1`
+/// and `VICTORY_BVH_BUILDER=0`); never runs when software BVH shaders may read arenas.
+pub(crate) fn release_extracted(dest_va: u64, size: u64) {
+    if dest_va == 0 || size == 0 || !ephemeral_release_allowed() {
+        return;
+    }
+    let mut to_retire = Vec::new();
+    {
+        let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = guard.as_mut() else { return };
+        m.release_extracted_range(dest_va, size, &mut to_retire);
+    }
+    retire_arenas_outside_lock(to_retire);
 }
 
 /// `VICTORY_BVH_TRACE=1`: the sizes the builder is asked for (its program of
@@ -1180,7 +2026,7 @@ mod dump {
         /// and the last frame, how often.
         pub(super) built: std::collections::BTreeMap<u64, (u64, u64, u64)>,
         /// The frame it is written at, and the copies.
-        due: Option<(u64, Vec<(ID3D12Resource, usize)>)>,
+        due: Option<(u64, Vec<(ID3D12Resource, usize, u64)>)>,
         done: bool,
     }
 
@@ -1235,15 +2081,17 @@ mod dump {
                 }
                 text += &format!("frame {}\n", self.frame);
                 for (page, held) in &self.pages {
-                    let arena = self.arenas.iter().position(|a| a.0 == held.copy).unwrap_or(usize::MAX);
-                    let at = held.at - self.arenas[arena].1;
+                    let Some(arena) = self.arenas.iter().position(|a| !a.retired && a.copy == held.copy) else {
+                        continue;
+                    };
+                    let at = held.at - self.arenas[arena].base;
                     text += &format!("{:#x} {arena} {at:#x}\n", page * PAGE);
                 }
                 let _ = std::fs::write(folder.join("pages.txt"), text);
-                for (n, (_, data)) in copies.iter().enumerate() {
+                for (n, (_, data, size)) in copies.iter().enumerate() {
                     // SAFETY: a mapping of an arena's bytes; the copies ran
                     // frames ago.
-                    let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, ARENA as usize) };
+                    let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, *size as usize) };
                     let _ = std::fs::write(folder.join(format!("arena-{n}.bin")), bytes);
                 }
                 tracing::info!(arenas = copies.len(), "title memory by address: the arenas are written out");
@@ -1255,23 +2103,29 @@ mod dump {
             self.dump.done = true;
             let Some(host) = host() else { return };
             let mut copies = Vec::new();
-            for &(n, _) in &self.arenas {
-                let buffer = &self.copies[n].buffer;
-                let Some((to, data)) = host.shared_buffer(ARENA) else { break };
+            for arena in &self.arenas {
+                if arena.retired {
+                    continue;
+                }
+                let buffer = &self.copies[arena.copy].buffer;
+                let Some((to, data)) = host.shared_buffer(arena.size) else { break };
                 // SAFETY: an open list; live buffers of those sizes. The list
                 // has not used the arena yet.
                 unsafe {
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    list.list.CopyBufferRegion(&to, 0, buffer, 0, ARENA);
+                    list.list.CopyBufferRegion(&to, 0, buffer, 0, arena.size);
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                 }
                 list.keep(&to);
-                copies.push((to, data as usize));
+                copies.push((to, data as usize, arena.size));
             }
             self.dump.due = Some((self.frame + 12, copies));
         }
     }
 }
+
+#[cfg(test)]
+mod producer_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1300,5 +2154,240 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    #[test]
+    fn ephemeral_release_gate_and_initial_read_arena_size() {
+        // Initial arena for Use::Reads is 4 MiB; Use::Builds is 16 MiB (256 × 64 KiB pages).
+        assert_eq!(ARENA, 16 << 20);
+        assert_eq!(ARENA_PAGES, 256);
+        assert_eq!(SPARE, 256);
+        assert_eq!(next_arena_bytes(false), 4 << 20);
+        assert_eq!(next_arena_bytes(true), 16 << 20);
+
+        // Strictly allowed ONLY when VICTORY_NATIVE_RT=1, suppress_builder=1, VICTORY_BVH_BUILDER=0.
+        assert!(ephemeral_release_gate(true, true, false));
+        assert!(!ephemeral_release_gate(true, true, true));
+        assert!(!ephemeral_release_gate(true, false, false));
+        assert!(!ephemeral_release_gate(false, true, false));
+        assert!(!ephemeral_release_gate(false, false, true));
+    }
+
+    #[test]
+    fn compact_sparse_arenas_preserves_page_contents_and_reclaims_upper_arena() {
+        let Some(mut m) = Memory::new() else {
+            return;
+        };
+        m.saw_builds = true;
+        // Allocate two 16 MiB builder arenas (256 pages each) and verify exact sizing.
+        assert!(m.another(ARENA));
+        assert!(m.another(ARENA));
+        assert_eq!(m.arenas.len(), 2);
+        assert_eq!(m.arenas[0].size, 16 << 20);
+        assert_eq!(m.arenas[0].free.len(), 256);
+        assert_eq!(m.arenas[1].size, 16 << 20);
+        assert_eq!(m.arenas[1].free.len(), 256);
+
+        // Place 2 pages in arena 0 and 3 pages in arena 1 (occupancy 3/256 = 1.17% < 35%).
+        let copy0 = m.arenas[0].copy;
+        for i in 0..2u64 {
+            let at = m.arenas[0].free.pop().unwrap();
+            m.arenas[0].live_pages += 1;
+            m.free_pages -= 1;
+            m.hold(0x3_0000 + i, at, copy0);
+        }
+
+        let copy1 = m.arenas[1].copy;
+        let moved_pages = [0x3_0100u64, 0x3_0101, 0x3_0102];
+        for (idx, &p) in moved_pages.iter().enumerate() {
+            let at = m.arenas[1].free.pop().unwrap();
+            m.arenas[1].live_pages += 1;
+            m.free_pages -= 1;
+            m.hold(p, at, copy1);
+            // Write distinct deterministic pattern across the full 64 KiB page.
+            let slice = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, PAGE as usize) };
+            for (b_idx, byte) in slice.iter_mut().enumerate() {
+                *byte = ((idx as u8).wrapping_mul(53)) ^ ((b_idx as u8).wrapping_add(17));
+            }
+        }
+
+        // Pin one page in arena 1 -> compaction must skip arena 1 while any page is pinned.
+        let mut to_retire = Vec::new();
+        m.pages.get_mut(&moved_pages[0]).unwrap().pinned = 1;
+        assert_eq!(m.compact_sparse_arenas(None, &mut to_retire), 0);
+        assert!(!m.arenas[1].retired);
+        assert_eq!(m.arenas[1].live_pages, 3);
+
+        // Unpin -> compaction moves all 3 pages into arena 0, preserves exact 64 KiB contents,
+        // updates directory entries cleanly, and retires upper arena 1 to the 4 KiB null copy.
+        m.pages.get_mut(&moved_pages[0]).unwrap().pinned = 0;
+        assert_eq!(m.compact_sparse_arenas(None, &mut to_retire), 3);
+        retire_arenas_outside_lock(to_retire);
+        assert_eq!(m.arenas[0].live_pages, 5);
+        assert_eq!(m.arenas[1].live_pages, 0);
+        assert!(m.arenas[1].retired);
+        assert!(m.retired_copies.contains(&copy1));
+        assert_eq!(m.copies[copy1].span().1, NULL_COPY_BYTES);
+
+        for (idx, &p) in moved_pages.iter().enumerate() {
+            let held = m.pages.get(&p).expect("moved page stays tracked");
+            assert_eq!(held.copy, copy0);
+            let dir_copy = unsafe { m.entry(p).read() };
+            let dir_off = unsafe { m.entry(p).add(1).read() };
+            assert_eq!(dir_copy, copy0 as u32 + 1);
+            assert_eq!(u64::from(dir_off), held.at as u64 - m.copies[copy0].span().0);
+
+            let slice = unsafe { std::slice::from_raw_parts(held.at as *const u8, PAGE as usize) };
+            for (b_idx, &byte) in slice.iter().enumerate() {
+                let expected = ((idx as u8).wrapping_mul(53)) ^ ((b_idx as u8).wrapping_add(17));
+                assert_eq!(byte, expected, "page {p:#x} byte {b_idx} corrupted across compaction");
+            }
+        }
+    }
+
+    #[test]
+    fn release_extracted_reclaims_empty_arenas_and_substitutes_null_copy() {
+        let Some(mut m) = Memory::new() else {
+            return;
+        };
+        m.saw_builds = true;
+        // Allocate two small test arenas (4 MiB each) so the test stays fast and light.
+        assert!(m.another(READ_ARENA));
+        assert!(m.another(READ_ARENA));
+        assert_eq!(m.arenas.len(), 2);
+        assert_eq!(m.arenas.iter().filter(|a| !a.retired).count(), 2);
+
+        // Map one page in arena 0 and one page in arena 1 directly.
+        let copy0 = m.arenas[0].copy;
+        let at0 = m.arenas[0].free.pop().unwrap();
+        m.arenas[0].live_pages += 1;
+        m.free_pages -= 1;
+        let page0 = 0x2_0000u64;
+        m.hold(page0, at0, copy0);
+
+        let copy1 = m.arenas[1].copy;
+        let at1 = m.arenas[1].free.pop().unwrap();
+        m.arenas[1].live_pages += 1;
+        m.free_pages -= 1;
+        let page1 = 0x2_0001u64;
+        m.hold(page1, at1, copy1);
+
+        // Pin page1 twice, simulate first extract completion: stays pinned & live.
+        let mut to_retire = Vec::new();
+        m.pages.get_mut(&page1).unwrap().pinned = 2;
+        assert_eq!(m.release_extracted_range(page1 * PAGE, PAGE, &mut to_retire), 0);
+        assert_eq!(m.arenas[1].live_pages, 1);
+
+        // Release page0 (unpinned) and page1 (last pin drops to 0): both pages free,
+        // directory entries zero out, and arena 1 retires while arena 0 stays as 1 warm spare.
+        assert_eq!(m.release_extracted_range(page0 * PAGE, PAGE, &mut to_retire), 0);
+        assert_eq!(m.release_extracted_range(page1 * PAGE, PAGE, &mut to_retire), 1);
+        retire_arenas_outside_lock(to_retire);
+        assert_eq!(unsafe { m.entry(page0).read() }, 0);
+        assert_eq!(unsafe { m.entry(page1).read() }, 0);
+        assert_eq!(m.arenas[0].live_pages, 0);
+        assert_eq!(m.arenas[1].live_pages, 0);
+        assert!(!m.arenas[0].retired);
+        assert!(m.arenas[1].retired);
+        assert!(m.retired_copies.contains(&copy1));
+        // `copies[copy1]` is now replaced with the shared 4 KiB null UAV so descriptors stay valid.
+        assert_eq!(m.copies[copy1].span().1, NULL_COPY_BYTES);
+    }
+
+    #[test]
+    fn faults_all_scales_past_2048_and_lru_evicts_cold_pages() {
+        // Default fault cap must comfortably exceed the old 2,048 ceiling (at least 8,192).
+        assert!(DEFAULT_FAULTS_ALL >= 8192);
+        assert_eq!(parse_faults_all_limit(None), DEFAULT_FAULTS_ALL);
+        assert_eq!(parse_faults_all_limit(Some("")), DEFAULT_FAULTS_ALL);
+        assert_eq!(parse_faults_all_limit(Some("0")), DEFAULT_FAULTS_ALL);
+        assert_eq!(parse_faults_all_limit(Some("12000")), 12_000);
+        assert_eq!(parse_faults_all_limit(Some("999999999")), MOST);
+
+        let Some(mut m) = Memory::new() else {
+            return;
+        };
+        m.saw_builds = true;
+        // Allocate 9 builder arenas (9 × 256 = 2,304 pages > 2,048) and verify > 2,048 faulted pages
+        // are accepted without hitting `made=0` starvation.
+        for _ in 0..9 {
+            assert!(m.another(ARENA));
+        }
+        m.frame = 100;
+        let limit = DEFAULT_FAULTS_ALL;
+        let mut mapped_faults = 0usize;
+        for i in 0..2200u64 {
+            assert!(m.ensure_fault_capacity(limit), "page {i} must not starve below {limit}");
+            let (copy, at) = m.pop_free_page().expect("free arena page");
+            let page = 0x4_0000 + i;
+            m.hold(page, at, copy);
+            let held = m.pages.get_mut(&page).unwrap();
+            held.faulted = true;
+            // Stagger ages so page 0 is oldest (`frame 10`), page 1 is `frame 20`, others `frame 100`.
+            held.born = if i == 0 {
+                10
+            } else if i == 1 {
+                20
+            } else {
+                100
+            };
+            m.live_faulted += 1;
+            mapped_faults += 1;
+        }
+        assert_eq!(mapped_faults, 2200);
+        assert_eq!(m.live_faulted, 2200);
+
+        // Now test LRU eviction when hitting an active cap equal to `live_faulted` (2200):
+        // Pin oldest page 0 -> LRU must skip pinned page 0 and evict cold page 1 (`age = 80 >= 32`).
+        m.pages.get_mut(&0x4_0000).unwrap().pinned = 1;
+        assert!(m.ensure_fault_capacity(2200));
+        assert_eq!(m.live_faulted, 2199);
+        assert!(m.pages.contains_key(&0x4_0000), "pinned cold page must not be evicted");
+        assert!(!m.pages.contains_key(&0x4_0001), "oldest unpinned cold page must be LRU-evicted");
+        assert_eq!(unsafe { m.entry(0x4_0001).read() }, 0);
+
+        // Unpin page 0, keep all other pages young (`frame = 100`, `born = 100` -> age 0 < 32):
+        // Eviction reclaims page 0 (`age = 90 >= 32`), then refuses to evict hot pages (`age < 32`).
+        m.pages.get_mut(&0x4_0000).unwrap().pinned = 0;
+        assert!(m.ensure_fault_capacity(2199));
+        assert!(!m.pages.contains_key(&0x4_0000));
+        assert_eq!(m.live_faulted, 2198);
+        assert!(
+            !m.ensure_fault_capacity(2198),
+            "hot pages younger than COLD_FAULT_AGE_FRAMES must never be evicted mid-flight"
+        );
+    }
+
+    #[test]
+    fn compact_sparse_arenas_triggers_below_fifty_percent_and_reclaims_empty() {
+        assert_eq!(COMPACT_MAX_OCCUPANCY_PCT, 50);
+        let Some(mut m) = Memory::new() else {
+            return;
+        };
+        m.saw_builds = true;
+        // Two 4 MiB arenas (64 pages each).
+        assert!(m.another(READ_ARENA));
+        assert!(m.another(READ_ARENA));
+        let copy1 = m.arenas[1].copy;
+        // Put 32 pages (50.0% occupancy -> NOT < 50%) in arena 1: must NOT compact.
+        for i in 0..32u64 {
+            let at = m.arenas[1].free.pop().unwrap();
+            m.arenas[1].live_pages += 1;
+            m.free_pages -= 1;
+            m.hold(0x5_0000 + i, at, copy1);
+        }
+        let mut to_retire = Vec::new();
+        assert_eq!(m.compact_sparse_arenas(None, &mut to_retire), 0);
+        assert!(!m.arenas[1].retired);
+
+        // Release 6 pages so arena 1 drops to 26/64 = 40.6% (< 50%, > old 35%): MUST compact and retire!
+        for i in 26..32u64 {
+            assert!(m.release_page(0x5_0000 + i));
+        }
+        assert_eq!(m.compact_sparse_arenas(None, &mut to_retire), 26);
+        assert!(m.arenas[1].retired);
+        assert_eq!(m.arenas[0].live_pages, 26);
+        assert!(!to_retire.is_empty(), "drained arena must be queued for retirement outside lock");
+        retire_arenas_outside_lock(to_retire);
     }
 }
