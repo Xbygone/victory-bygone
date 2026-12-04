@@ -490,7 +490,9 @@ fn toggle_borderless(hwnd: HWND) {
         let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
         let sw = wm::GetSystemMetrics(wm::SM_CXSCREEN);
         let sh = wm::GetSystemMetrics(wm::SM_CYSCREEN);
-        if (style & wm::WS_CAPTION) == 0 {
+        let to_windowed = (style & wm::WS_CAPTION) == 0;
+        if to_windowed {
+            super::gameinput::request_mouse_unlock();
             let win_style = (style & !wm::WS_POPUP) | wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE;
             let w = 1280.min(sw);
             let h = 720.min(sh);
@@ -519,6 +521,9 @@ fn toggle_borderless(hwnd: HWND) {
                 wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_SHOWWINDOW,
             );
         }
+        #[cfg(windows)]
+        victory_gpu::present::notify_window_mode_changed(to_windowed);
+        wm::PostMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, 1);
     }
 }
 
@@ -528,6 +533,15 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Hide the cursor on the window's UI thread while KBM mouse-look is locked.
+    if message == wm::WM_SETCURSOR
+        && (lparam & 0xFFFF) == 1
+        && super::gameinput::is_mouse_locked()
+    {
+        // SAFETY: null HCURSOR hides the cursor on the owning UI thread.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        return 1;
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {

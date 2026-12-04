@@ -233,6 +233,30 @@ impl MouseLook {
 /// two title reads even during frame-time spikes.
 static PAD_READ_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Shared KBM mouse-look lock state read by `lifecycle::window_proc` on the UI
+/// thread (`WM_SETCURSOR`) so the cursor hides reliably while locked.
+static MOUSE_LOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Set by `lifecycle::toggle_borderless` when switching to windowed mode so the
+/// cursor is immediately freed to move/drag the window until clicked again.
+static UNLOCK_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Returns whether KBM mouse-look currently holds the cursor locked.
+pub(crate) fn is_mouse_locked() -> bool {
+    MOUSE_LOCKED.load(Ordering::Relaxed)
+}
+
+/// Requests that KBM mouse-look unlock and immediately releases cursor clipping.
+pub(crate) fn request_mouse_unlock() {
+    UNLOCK_REQUESTED.store(true, Ordering::Release);
+    MOUSE_LOCKED.store(false, Ordering::Release);
+    #[cfg(windows)]
+    {
+        // SAFETY: passing null releases any active cursor clip rect.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(std::ptr::null()) };
+    }
+}
+
 /// Click-to-lock mouse-look & low-FPS tap latch controller owned by [`Poller`].
 #[derive(Default)]
 struct KbmController {
@@ -261,6 +285,44 @@ struct KbmController {
 
 impl KbmController {
     #[cfg(windows)]
+    fn sync_cursor_lock(
+        locked: bool,
+        hwnd: Option<windows_sys::Win32::Foundation::HWND>,
+        rect: Option<(i32, i32, i32, i32)>,
+    ) {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, PostMessageW, WM_SETCURSOR};
+
+        let prev = MOUSE_LOCKED.swap(locked, Ordering::Relaxed);
+        if locked {
+            if let Some((l, t, r, b)) = rect {
+                let pad_x = ((r - l) / 8).clamp(0, 24);
+                let pad_top = ((b - t) / 6).clamp(0, 48);
+                let pad_bot = ((b - t) / 8).clamp(0, 24);
+                let clip = RECT {
+                    left: l + pad_x,
+                    top: t + pad_top,
+                    right: (r - pad_x).max(l + pad_x + 1),
+                    bottom: (b - pad_bot).max(t + pad_top + 1),
+                };
+                // SAFETY: valid RECT inside our foreground window.
+                unsafe { ClipCursor(&clip) };
+            }
+            if !prev && let Some(h) = hwnd {
+                // SAFETY: asks the window's UI thread to refresh WM_SETCURSOR immediately.
+                unsafe { PostMessageW(h, WM_SETCURSOR, h as usize, 1) };
+            }
+        } else if prev {
+            // SAFETY: null releases any active cursor clip rect.
+            unsafe { ClipCursor(std::ptr::null()) };
+            if let Some(h) = hwnd {
+                // SAFETY: asks the window's UI thread to restore the cursor immediately.
+                unsafe { PostMessageW(h, WM_SETCURSOR, h as usize, 1) };
+            }
+        }
+    }
+
+    #[cfg(windows)]
     fn mouse_pad(&mut self) -> PadState {
         use windows_sys::Win32::Foundation::{POINT, RECT};
         use windows_sys::Win32::System::Threading::GetCurrentProcessId;
@@ -271,7 +333,12 @@ impl KbmController {
         };
 
         if !pc_kbm() {
+            Self::sync_cursor_lock(false, None, None);
             return PadState::default();
+        }
+        if UNLOCK_REQUESTED.swap(false, Ordering::AcqRel) && self.mouse_locked {
+            self.mouse_locked = false;
+            self.mouse_look.reset();
         }
         let key_down = |vk: i32| -> bool {
             // SAFETY: plain query.
@@ -294,6 +361,7 @@ impl KbmController {
                 self.mouse_locked = false;
                 tracing::info!("mouse look unlocked (focus lost)");
             }
+            Self::sync_cursor_lock(false, None, None);
             self.mouse_look.reset();
             self.last_poll = None;
             self.toggle_was_down = false;
@@ -326,6 +394,7 @@ impl KbmController {
         };
 
         let Some((c_left, c_top, c_right, c_bottom)) = client_rect else {
+            Self::sync_cursor_lock(false, Some(hwnd), None);
             self.mouse_look.reset();
             self.last_poll = None;
             return PadState::default();
@@ -350,6 +419,12 @@ impl KbmController {
             self.mouse_look.reset();
             tracing::info!("mouse look auto-locked on click");
         }
+
+        Self::sync_cursor_lock(
+            self.mouse_locked,
+            Some(hwnd),
+            Some((c_left, c_top, c_right, c_bottom)),
+        );
 
         let vehicle_key = self.mouse_locked && key_down(i32::from(b'F'));
         if vehicle_key && !self.vehicle_key_down {

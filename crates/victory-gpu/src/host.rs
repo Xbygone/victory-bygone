@@ -16313,7 +16313,8 @@ impl Host {
                 }
             }
         }
-        if (p.width, p.height, p.format) != (width, height, format) {
+        let mode_changed = crate::present::take_window_mode_changed();
+        if (p.width, p.height, p.format) != (width, height, format) || mode_changed {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -16338,12 +16339,16 @@ impl Host {
                         height,
                         format = format.0,
                         frame,
+                        mode_changed,
                         "the swap chain's buffers were made again for another size or format"
                     );
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain not resized");
+                    tracing::warn!(error = %e, width, height, mode_changed, "swap chain not resized");
+                    if mode_changed {
+                        *presenter = None;
+                    }
                     return None;
                 }
             }

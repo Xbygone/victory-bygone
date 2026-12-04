@@ -631,11 +631,12 @@ impl PresentState {
     pub(crate) fn present(&mut self, swap_chain: &IDXGISwapChain3) {
         HAS_PRESENTED.store(true, Ordering::Release);
         self.latency_awaited = false;
+        let windowed = WINDOWED_MODE.load(Ordering::Acquire);
         // SAFETY: `swap_chain` is live.
         unsafe {
             if self.vsync {
                 let _ = swap_chain.Present(1, DXGI_PRESENT(0));
-            } else if self.tearing_enabled {
+            } else if self.tearing_enabled && !windowed {
                 let hr = swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
                 if hr.is_err() {
                     let _ = swap_chain.Present(0, DXGI_PRESENT(0));
@@ -659,6 +660,21 @@ pub struct ScreenshotFrame {
 }
 
 static HAS_PRESENTED: AtomicBool = AtomicBool::new(false);
+static WINDOW_MODE_CHANGED: AtomicBool = AtomicBool::new(false);
+static WINDOWED_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Signals the presenter that the title window switched between borderless
+/// fullscreen (`windowed == false`) and a framed window (`windowed == true`)
+/// so the swap chain rebinds to DWM and avoids windowed tearing stalls.
+pub fn notify_window_mode_changed(windowed: bool) {
+    WINDOWED_MODE.store(windowed, Ordering::Release);
+    WINDOW_MODE_CHANGED.store(true, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn take_window_mode_changed() -> bool {
+    WINDOW_MODE_CHANGED.swap(false, Ordering::AcqRel)
+}
 static SCREENSHOT_PENDING: AtomicBool = AtomicBool::new(false);
 static NEXT_SHOT_ID: AtomicU64 = AtomicU64::new(1);
 static SCREENSHOT_WAITERS: Mutex<Vec<(u64, SyncSender<ScreenshotFrame>)>> = Mutex::new(Vec::new());

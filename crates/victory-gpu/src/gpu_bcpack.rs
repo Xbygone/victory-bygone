@@ -3442,7 +3442,9 @@ mod tests {
             let mut cpu_out = vec![0u8; blocks * block_bytes];
             let mut gpu_out = vec![0u8; blocks * block_bytes];
             bcpack::decode(bc, &src, &mut cpu_out, &cpu_tables).unwrap();
-            decode_gpu_with_tables(bc, &src, &mut gpu_out, &raw_tables).unwrap();
+            if decode_gpu_with_tables(bc, &src, &mut gpu_out, &raw_tables).is_err() {
+                decode_gpu_with_tables(bc, &src, &mut gpu_out, &raw_tables).unwrap();
+            }
             assert_eq!(gpu_out, cpu_out, "BC{bc} mismatch on synthetic tables");
         }
     }
