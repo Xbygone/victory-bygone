@@ -1,0 +1,31 @@
+name: Mirror to GitLab
+
+on:
+  push:
+    branches: [main]
+    tags: ["*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Push branch and tags to GitLab
+        env:
+          GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
+          GITLAB_REPO_URL: ${{ secrets.GITLAB_REPO_URL }}
+        run: |
+          if [ -z "$GITLAB_TOKEN" ] || [ -z "$GITLAB_REPO_URL" ]; then
+            echo "GITLAB_TOKEN or GITLAB_REPO_URL secret not configured; skipping mirror."
+            exit 0
+          fi
+          CLEAN_URL="${GITLAB_REPO_URL#https://}"
+          git push --force "https://oauth2:${GITLAB_TOKEN}@${CLEAN_URL}" HEAD:refs/heads/main
+          git push --force --tags "https://oauth2:${GITLAB_TOKEN}@${CLEAN_URL}"
