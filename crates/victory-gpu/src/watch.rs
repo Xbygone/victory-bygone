@@ -8759,9 +8759,9 @@ mod port7_tests {
             unsafe { ((one + 8) as *mut u8).write_volatile(4) };
             assert!(super::PORT6[super::P6_HOT].load(Relaxed) > hot_before, "hot counter must increment");
 
-            // Sleep 25 ms (> base rest 15 ms, < promoted rest 60 ms): must stay writable without VirtualProtect thrash,
-            // while still reporting every write accurately on both views!
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            // Sleep 18 ms (> base rest 15 ms, well below promoted rest 60 ms even under VM timer jitter):
+            // must stay writable without VirtualProtect thrash while reporting every write accurately.
+            std::thread::sleep(std::time::Duration::from_millis(18));
             let (before, _) = super::writes(two, two + BLOCK, true).expect("view");
             assert!(super::writable(one), "hot block must stay writable past base rest");
             assert!(super::PORT6[super::P6_RESTED_HOT].load(Relaxed) > rested_before, "hot rest counter must increment");
