@@ -8844,8 +8844,11 @@ mod port7_tests {
         }
     }
 
+    static ASK_ONCE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn group_pieces_coalesces_same_reservation_and_splits_across_reservations() {
+        let _ask_once_guard = ASK_ONCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         const RES_A_PAGES: usize = 320; // 20 MiB (> old 8 MiB AHEAD_GAP)
         const RES_B_PAGES: usize = 32;  // 2 MiB
@@ -8930,6 +8933,7 @@ mod port7_tests {
 
     #[test]
     fn drain_early_pieces_coalesces_respects_kept_and_never_loses_writes() {
+        let _ask_once_guard = ASK_ONCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         const PAGES: usize = 3 * super::EARLY_PIECE; // 6 MiB = 3 buckets of 2 MiB
         // SAFETY: private MEM_WRITE_WATCH reservation freed before return.
@@ -9005,6 +9009,7 @@ mod port7_tests {
 
     #[test]
     fn adaptive_hot_range_suppression_engages_resets_at_present_and_never_drops_writes() {
+        let _ask_once_guard = ASK_ONCE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         const PAGES: usize = 4;
         const SIZE: usize = PAGES * PAGE;
