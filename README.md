@@ -1,10 +1,29 @@
-# VIctory-Bygone (`bygone-v21`) — FSR 4.1.2 1080p + Hardware DXR 1.1 + Async Audio (AMD RDNA 4 / 16 GB RAM)
+# VIctory-Bygone (`bygone-v21.1`) — FSR 4.1.2 1080p + Hardware DXR 1.1 + Async Audio (AMD RDNA 4 / 16 GB RAM)
+
+[![CI](https://github.com/Xbygone/victory-bygone/actions/workflows/ci.yml/badge.svg)](https://github.com/Xbygone/victory-bygone/actions/workflows/ci.yml)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/tag/Xbygone/victory-bygone?label=release)](https://github.com/Xbygone/victory-bygone/tags)
 
 **VIctory-Bygone** is a clean-room, performance- and memory-focused **GPL-3.0** fork of [Marvisak/VIctory](https://github.com/Marvisak/VIctory), built on top of [maren-halv/VIctory-Fast](https://github.com/maren-halv/VIctory-Fast) and community contributions, tuned for **1080p (`1920x1080`) output** with **AMD FidelityFX Super Resolution 4.1.2 (Super Resolution only — zero Frame Generation)**, **Hardware DirectX Raytracing (DXR Tier 1.1 `RayQuery`)**, **asynchronous multi-threaded audio offload**, **ReBAR VRAM offloading**, and **16 GB system RAM stability** on **AMD RDNA 4** (`Radeon RX 9060 XT / 9070 / 9070 XT`).
 
 > **Legal, Clean-Room & Asset Policy**
 >
-> **This repository is an independent clean-room interoperability runtime.** It contains **zero** copyrighted title assets, executables, DLLs, shaders, textures, audio, encryption keys, title-specific dumps, or personal paths. Users must supply their own legally obtained copy outside this repository. All external SDK binaries (such as official AMD FidelityFX SDK DLLs) stay outside git. Licensed under **GNU General Public License v3.0** ([LICENSE](LICENSE)).
+> **This repository is an independent clean-room interoperability runtime.** It contains **zero** copyrighted title assets, executables, DLLs, shaders, textures, audio, encryption keys, title-specific dumps, or personal paths (enforced in CI via `xtask` `repository_passes_policy`). Users must supply their own legally obtained copy outside this repository. All external SDK binaries (such as official AMD FidelityFX SDK DLLs) stay outside git. Licensed under **GNU General Public License v3.0** ([LICENSE](LICENSE)).
+
+---
+
+## Playability & Feature Matrix (Verified on Series X Mode)
+
+| Milestone / Subsystem | Status | Session & Verification Details |
+|---|---|---|
+| **Executable Boots & Menus** | Working | Reaches title screen, navigates menus, loads playable 3D world |
+| **3D Gameplay & Camera Control** | Working | Full 3D indoor/outdoor rendering, character movement, camera look |
+| **Hardware Ray Tracing (DXR 1.1)** | Working | Native D3D12 `RayQuery` (`tier=11`), `missing_blas=0`, `normals_oom=0` |
+| **Upscaling (FSR 4.1.2 `1080p`)** | Working | `1280x720 -> 1920x1080` temporal dispatch (`provider="4.1.2"`), **0 FrameGen** |
+| **Audio (Opus + Convolution Reverb)** | Working | Async 4-thread Opus decode (`VICTORY_APU_ASYNC=1`) + 2-thread FFT reverb (`VICTORY_DSP_ASYNC=1`) |
+| **PC Keyboard & Mouse + Icons** | Working | Click-to-lock mouse look, Win32 union + read-counted tap latch, in-memory `VICTORY_REPLACE_STREAMS` |
+| **Long-Session Stability (16 GB RAM)** | Working | 360 s (6 min) continuous run: `0 MB` VRAM leak (`398` rotated arenas reclaimed), `0` errors / `0` OOM |
+| **CI & Asset Policy** | Passing | `clippy --all-targets`, `clippy --all-features`, `cargo test --workspace --locked`, `xtask` policy |
 
 ---
 
@@ -43,16 +62,17 @@
 
 ## Verified Benchmark Results (Series X Mode — 1080p Output)
 
-**Test System:** AMD Ryzen 5 7500X3D (6C/12T) • AMD Radeon RX 9060 XT (16 GB VRAM, RDNA 4, ReBAR, DXR Tier 1.1) • **16 GB System RAM** • Windows 11 x64 (`1920x1080`)
+**Test System:** AMD Ryzen 5 7500X3D (6C/12T) • AMD Radeon RX 9060 XT (16 GB VRAM, RDNA 4, ReBAR, DXR Tier 1.1) • **16 GB System RAM** • Windows 11 x64 (`1920x1080`)  
+**Session Protocol:** Boot to playable 3D starting indoor scene with warm `25,782`-shader RDNA 4 cache (`VICTORY_NATIVE_RT=1`), continuous `120 s` and `360 s` runs measured via built-in `victory-gpu` telemetry logs (no Frame Generation).
 
-| Metric | Baseline (Software BVH) | `bygone-v21` (FSR 4.1.2 `1080p` + DXR 1.1 + Async Audio + BAR) |
+| Metric | Baseline (Software BVH) | `bygone-v21.1` (FSR 4.1.2 `1080p` + DXR 1.1 + Async Audio + BAR) |
 |---|---|---|
 | **Output / Upscaler** | `1280x720` console upscale | **`1920x1080` via FSR 4.1.2 (`1280x720 -> 1920x1080`, 0 FrameGen)** |
 | **Ray Tracing Backend** | Software Compute BVH | **Hardware DXR Tier 1.1 (`VICTORY_NATIVE_RT=1`)** |
-| **Heavy Indoor Scene** | `10.7–11.8 FPS` (`85–93 ms/f`) | **`23.0+ FPS` (`~43.5 ms/f`, `85%` GPU busy)** |
+| **Playable Indoor 3D Scene** | `10.7–11.8 FPS` (`85–93 ms/f`) | **`23.0+ FPS` (`~43.5 ms/f`, `85%` GPU busy)** |
 | **Audio Pipeline** | Synchronous on mixer thread (crackling) | **Async 4T Opus + 2T FFT Reverb (`0` mixer stalls)** |
-| **VRAM / Long-Session Leak** | `+22 MB/s` OOM crash in ~4 min | **0 MB leaked (`0` `0x8007000E`, `0` errors)** |
-| **Texture Eviction Churn** | `3,375 MB` evicted | **`130–666 MB` (`VICTORY_TEXTURE_BUDGET_MB=4096`)** |
+| **VRAM / Working Set RAM** | `6.3 GB` VRAM / `+22 MB/s` leak | **`8.35+ GB / 15.4 GB` VRAM (`bar 1,894 MB`), `11.2 GB` working set, `0 MB` leaked** |
+| **Texture Eviction Churn** | `3,375 MB` evicted | **`145 MB` (`VICTORY_TEXTURE_BUDGET_MB=6144`)** |
 
 ---
 
