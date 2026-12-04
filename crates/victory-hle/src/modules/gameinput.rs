@@ -102,7 +102,7 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
 /// (`VICTORY_KBM=1`). Left stick stays W/A/S/D; right
 /// stick is driven by mouse look (click-to-lock or toggled with F2 / `` ` ``)
 /// plus I/J/K/L fallback; triggers come from LMB (RT) and RMB (LT).
-const PC_BUTTONS: [(u8, u32); 28] = [
+const PC_BUTTONS: [(u8, u32); 32] = [
     (0x1B, MENU),           // Esc (also unlocks mouse look)
     (b'P', MENU),           // Pause / Map
     (b'V', VIEW),           // Change camera perspective
@@ -115,8 +115,12 @@ const PC_BUTTONS: [(u8, u32); 28] = [
     (b'R', B),              // Reload / Melee
     (0x08, B),              // Backspace: Back / Cancel (menus)
     (b'F', Y),              // Enter / Exit vehicle
-    (0x09, LEFT_SHOULDER),  // Tab: Weapon wheel (LB)
-    (b'Q', RIGHT_SHOULDER), // Q: Take cover / Handbrake (RB)
+    (0x09, LEFT_SHOULDER),  // Tab: Weapon wheel / Prev menu tab (LB)
+    (0x21, LEFT_SHOULDER),  // PageUp: Prev menu tab (LB)
+    (0xDB, LEFT_SHOULDER),  // '[': Prev menu tab (LB)
+    (b'Q', RIGHT_SHOULDER), // Q: Take cover / Handbrake / Next menu tab (RB)
+    (0x22, RIGHT_SHOULDER), // PageDown: Next menu tab (RB)
+    (0xDD, RIGHT_SHOULDER), // ']': Next menu tab (RB)
     (0x11, LEFT_STICK),     // Generic Ctrl: Crouch / Stealth / Horn (L3)
     (0xA2, LEFT_STICK),     // Left Ctrl: Crouch / Stealth / Horn (L3)
     (0xA3, LEFT_STICK),     // Right Ctrl: Crouch / Stealth / Horn (L3)
