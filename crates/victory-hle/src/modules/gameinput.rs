@@ -102,10 +102,11 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
 /// (`VICTORY_KBM=1`). Left stick stays W/A/S/D; right
 /// stick is driven by mouse look (click-to-lock or toggled with F2 / `` ` ``)
 /// plus I/J/K/L fallback; triggers come from LMB (RT) and RMB (LT).
-const PC_BUTTONS: [(u8, u32); 26] = [
+const PC_BUTTONS: [(u8, u32); 28] = [
     (0x1B, MENU),           // Esc (also unlocks mouse look)
     (b'P', MENU),           // Pause / Map
     (b'V', VIEW),           // Change camera perspective
+    (0x10, A),              // Generic Shift: Sprint
     (0xA0, A),              // Left Shift: Sprint
     (0xA1, A),              // Right Shift: Sprint
     (0x0D, A),              // Enter: Confirm (menus)
@@ -116,6 +117,7 @@ const PC_BUTTONS: [(u8, u32); 26] = [
     (b'F', Y),              // Enter / Exit vehicle
     (0x09, LEFT_SHOULDER),  // Tab: Weapon wheel (LB)
     (b'Q', RIGHT_SHOULDER), // Q: Take cover / Handbrake (RB)
+    (0x11, LEFT_STICK),     // Generic Ctrl: Crouch / Stealth / Horn (L3)
     (0xA2, LEFT_STICK),     // Left Ctrl: Crouch / Stealth / Horn (L3)
     (0xA3, LEFT_STICK),     // Right Ctrl: Crouch / Stealth / Horn (L3)
     (b'C', RIGHT_STICK),    // C: Look behind / Special (R3)
@@ -127,8 +129,8 @@ const PC_BUTTONS: [(u8, u32); 26] = [
     (b'M', UP),             // M: Phone / Menu (D-pad Up)
     (0x28, DOWN),           // Down arrow: Character wheel / Minimap (D-pad Down)
     (b'Z', DOWN),           // Z: Expand minimap / Character wheel (D-pad Down)
-    (0x25, LEFT),           // Left arrow (D-pad Left)
     (b'G', LEFT),           // G: Throw / Context left (D-pad Left)
+    (0x25, LEFT),           // Left arrow (D-pad Left)
 ];
 
 /// PC-style keyboard + mouse stand-in pad (`VICTORY_KBM=1`).
@@ -226,6 +228,11 @@ impl MouseLook {
     }
 }
 
+/// Incremented each time the title reads a gamepad reading via `GetCurrentReading`.
+/// Lets [`KbmController::apply_latch`] guarantee brief taps are observed by at least
+/// two title reads even during frame-time spikes.
+static PAD_READ_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Click-to-lock mouse-look & low-FPS tap latch controller owned by [`Poller`].
 #[derive(Default)]
 struct KbmController {
@@ -246,7 +253,9 @@ struct KbmController {
     #[cfg(windows)]
     mouse_look: MouseLook,
     latched_buttons: u32,
-    latch_until: Option<Instant>,
+    latch_min_until: Option<Instant>,
+    latch_max_until: Option<Instant>,
+    latch_read_seq: u64,
     prev_raw_buttons: u32,
 }
 
@@ -436,25 +445,33 @@ impl KbmController {
         }
     }
 
-    /// Holds newly pressed buttons for at least 65 ms so low-FPS frames never
-    /// miss a brief key/mouse tap when `VICTORY_INPUT_LATCH` is enabled.
+    /// Holds newly pressed buttons until the title has polled the pad at least
+    /// twice (and at least 80 ms, capped at 250 ms) so brief key/mouse taps are
+    /// never dropped during low-FPS frames or frame-time spikes.
     fn apply_latch(&mut self, pad: &mut PadState) {
         if !latch_enabled() {
             return;
         }
         let now = Instant::now();
+        let reads = PAD_READ_SEQ.load(Ordering::Relaxed);
         let newly_pressed = pad.buttons & !self.prev_raw_buttons;
         self.prev_raw_buttons = pad.buttons;
         if newly_pressed != 0 {
             self.latched_buttons |= newly_pressed;
-            self.latch_until = Some(now + Duration::from_millis(65));
+            self.latch_read_seq = reads;
+            self.latch_min_until = Some(now + Duration::from_millis(80));
+            self.latch_max_until = Some(now + Duration::from_millis(250));
         }
-        if let Some(until) = self.latch_until {
-            if now < until {
-                pad.buttons |= self.latched_buttons;
-            } else {
+        if self.latched_buttons != 0 {
+            let min_done = self.latch_min_until.is_none_or(|t| now >= t);
+            let max_done = self.latch_max_until.is_none_or(|t| now >= t);
+            let consumed = reads.saturating_sub(self.latch_read_seq) >= 2;
+            if max_done || (min_done && consumed) {
                 self.latched_buttons = 0;
-                self.latch_until = None;
+                self.latch_min_until = None;
+                self.latch_max_until = None;
+            } else {
+                pad.buttons |= self.latched_buttons;
             }
         }
     }
@@ -1453,6 +1470,9 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
+    if input_kind & GAMEPAD_KIND != 0 {
+        PAD_READ_SEQ.fetch_add(1, Ordering::Relaxed);
+    }
     let dev_index = if device.is_null() {
         None
     } else {
@@ -2810,6 +2830,19 @@ mod host {
                 }
             }
             scripted_into(&mut self.vk_buf);
+            // Union Win32 `GetAsyncKeyState` while focused so transient native
+            // `GameInput.dll` empty/dropped keyboard readings never drop key presses.
+            if fg_tid.is_some() {
+                for vk in 0x08..=0xFE_u8 {
+                    if (0x10..=0x12).contains(&vk) || self.vk_buf.contains(&vk) {
+                        continue;
+                    }
+                    // SAFETY: plain query.
+                    if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                        self.vk_buf.push(vk);
+                    }
+                }
+            }
             if !self.vk_buf.is_empty() {
                 self.vk_buf
                     .retain(|vk| !out.iter().any(|k| k.virtual_key == *vk));
