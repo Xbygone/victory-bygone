@@ -3,6 +3,7 @@
 [![CI](https://github.com/Xbygone/victory-bygone/actions/workflows/ci.yml/badge.svg)](https://github.com/Xbygone/victory-bygone/actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/tag/Xbygone/victory-bygone?label=release)](https://github.com/Xbygone/victory-bygone/tags)
+[![GitLab Mirror](https://img.shields.io/badge/Mirror-GitLab-fc6d26?logo=gitlab)](https://gitlab.com/Xbygone/victory-bygone)
 
 **VIctory-Bygone** is a clean-room, performance- and memory-focused **GPL-3.0** fork of [Marvisak/VIctory](https://github.com/Marvisak/VIctory), built on top of [maren-halv/VIctory-Fast](https://github.com/maren-halv/VIctory-Fast) and community contributions, tuned for **1080p (`1920x1080`) output** with **AMD FidelityFX Super Resolution 4.1.2 (Super Resolution only — zero Frame Generation)**, **Hardware DirectX Raytracing (DXR Tier 1.1 `RayQuery`)**, **asynchronous multi-threaded audio offload**, **ReBAR VRAM offloading**, and **16 GB system RAM stability** on **AMD RDNA 4** (`Radeon RX 9060 XT / 9070 / 9070 XT`).
 
