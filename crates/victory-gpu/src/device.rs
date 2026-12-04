@@ -282,7 +282,7 @@ fn forwarded_feature_size(feature: u32) -> Option<usize> {
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::*;
-        return match feature {
+        match feature {
             5 => Some(size_of::<D3D12_FEATURE_DATA_FORMAT_INFO>()),
             6 => Some(size_of::<D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT>()),
             7 => Some(size_of::<D3D12_FEATURE_DATA_SHADER_MODEL>()),
@@ -316,7 +316,7 @@ fn forwarded_feature_size(feature: u32) -> Option<usize> {
             49 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS20>()),
             50 => Some(size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS21>()),
             _ => None,
-        };
+        }
     }
     #[cfg(not(windows))]
     match feature {

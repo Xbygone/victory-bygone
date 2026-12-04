@@ -703,7 +703,7 @@ mod tests {
         // SAFETY: a valid description.
         let texture = unsafe { crate::pool::texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) };
         if let Some(texture) = texture {
-            let at = texture_address(&texture, &desc);
+            let at = texture_address(&texture.0, &desc);
             println!("address {at:x?}");
             if let Some(at) = at {
                 let names = || with(|b| b.holders(at).iter().map(|e| e.what.clone()).collect::<Vec<_>>());

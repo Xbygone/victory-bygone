@@ -7,7 +7,9 @@
 //! output buffer). Activation hands back a status block whose second word is
 //! the ticket of the last completed command and whose fourth is its result;
 //! the title checks it one block later and treats a late command as an
-//! overrun. Commands complete when submitted here.
+//! overrun. Convolution commands run on our own threads and complete there
+//! (`VICTORY_DSP_ASYNC`, on unless `0`; `VICTORY_DSP_THREADS`, 2), as on the
+//! console's DSP beside its CPU; others complete when submitted.
 //!
 //! Convolution streams run a uniformly partitioned FFT overlap-add engine
 //! (block sizes `512 | 1024 | 2048`, FFT sizes `1024 | 2048 | 4096`, 1–2
@@ -26,7 +28,10 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock};
 
 use super::xasync::E_INVALIDARG;
@@ -409,10 +414,92 @@ pub struct Stream {
     kind: u32,
     frames: u32,
     channels: u32,
-    status: Box<Status>,
+    /// Read by the title; `submitted` written by the title's thread,
+    /// `completed` and `result` by whichever thread runs the command.
+    status: Box<UnsafeCell<Status>>,
+    /// Activation sequence number: picks which worker thread runs commands.
+    id: u32,
+    /// Convolution blocks run on worker threads ([`asynchronous`]).
+    asynchronous: bool,
+    /// Commands sent to worker threads and not yet completed.
+    in_flight: AtomicU32,
     plan: &'static FftPlan,
+    engine: Mutex<Engine>,
+    /// Reusable planar input copies (avoids heap allocations in `XDspSubmitCommand`).
+    spare: Mutex<Vec<Vec<f32>>>,
+}
+
+struct Engine {
     convolvers: Vec<ChannelConvolver>,
     scratch: Scratch,
+}
+
+static NEXT_STREAM_ID: AtomicU32 = AtomicU32::new(0);
+static LATE: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_DSP_ASYNC` (on unless `0`): convolution blocks run on our own
+/// threads, as on the console's DSP beside its CPU, instead of on the
+/// title's mixer thread. Never in unit tests unless explicitly enabled.
+fn asynchronous() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on =
+            !cfg!(test) && std::env::var("VICTORY_DSP_ASYNC").map_or(true, |v| v.trim() != "0");
+        tracing::info!(
+            on,
+            threads = threads(),
+            "audio DSP: convolution on our own threads (VICTORY_DSP_ASYNC)"
+        );
+        on
+    })
+}
+
+/// `VICTORY_DSP_THREADS` (2, 1..=8).
+fn threads() -> usize {
+    std::env::var("VICTORY_DSP_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(2, |n| n.clamp(1, 8))
+}
+
+struct Job {
+    stream: *const Stream,
+    input: Option<Vec<f32>>,
+    gains: [f32; 2],
+    output: *mut f32,
+    ticket: u32,
+}
+
+// SAFETY: the stream outlives its commands in flight (`XDspDeactivate`
+// waits for them); the output block is the title's, untouched by it until
+// the command completes, as on the console.
+unsafe impl Send for Job {}
+
+/// The DSP threads, made at the first asynchronous stream; a stream's
+/// commands go to thread `id % threads`, so they run in order.
+fn workers() -> &'static [Mutex<Sender<Job>>] {
+    static WORKERS: OnceLock<Vec<Mutex<Sender<Job>>>> = OnceLock::new();
+    WORKERS.get_or_init(|| {
+        (0..threads())
+            .map(|i| {
+                let (tx, rx) = channel::<Job>();
+                std::thread::Builder::new()
+                    .name(format!("victory-dsp-{i}"))
+                    .spawn(move || {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+                        };
+                        // SAFETY: our own thread's pseudo handle.
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                        while let Ok(job) = rx.recv() {
+                            run(job);
+                        }
+                    })
+                    .expect("audio DSP thread");
+                Mutex::new(tx)
+            })
+            .collect()
+    })
 }
 
 /// One block of work.
@@ -548,24 +635,32 @@ pub extern "system" fn XDspActivate(
         Vec::new()
     };
 
+    let id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+    let samples = frames_usize * channels_usize;
     let new = Box::new(Stream {
         dsp,
         kind,
         frames,
         channels,
-        status: Box::new(Status {
+        status: Box::new(UnsafeCell::new(Status {
             submitted: 0,
             completed: 0,
             reserved: 0,
             result: S_OK,
-        }),
+        })),
+        id,
+        asynchronous: kind == CONVOLUTION && asynchronous(),
+        in_flight: AtomicU32::new(0),
         plan,
-        convolvers,
-        scratch,
+        engine: Mutex::new(Engine {
+            convolvers,
+            scratch,
+        }),
+        spare: Mutex::new(vec![vec![0.0f32; samples]]),
     });
     // SAFETY: checked non-null.
     unsafe {
-        status.write(&*new.status);
+        status.write(new.status.get().cast_const());
         stream.write(Box::into_raw(new));
     }
     S_OK
@@ -575,7 +670,19 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     if stream.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: made by `XDspActivate`; deactivated once.
+    // SAFETY: made by `XDspActivate`; wait until no worker holds a pointer to it.
+    let in_flight = unsafe { &(*stream).in_flight };
+    let since = std::time::Instant::now();
+    while in_flight.load(Ordering::Acquire) != 0 {
+        if since.elapsed() > std::time::Duration::from_secs(5) {
+            tracing::warn!(
+                "audio DSP: a stream's commands still running after 5 s; the stream is left in place"
+            );
+            return S_OK;
+        }
+        std::thread::yield_now();
+    }
+    // SAFETY: made by `XDspActivate`; deactivated once and no commands in flight.
     let stream = unsafe { Box::from_raw(stream) };
     // SAFETY: the connection outlives its streams.
     let dsp = unsafe { &*stream.dsp };
@@ -583,8 +690,9 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// Processes one block synchronously via partitioned FFT overlap-add convolution
-/// (or zeroes output for unsupported non-convolution transform kinds).
+/// Processes one block via partitioned FFT overlap-add convolution (or zeroes
+/// output for unsupported non-convolution transform kinds). Convolution streams
+/// run on our own threads ([`asynchronous`]) and complete there; others at once.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -593,40 +701,125 @@ pub extern "system" fn XDspSubmitCommand(
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: a stream from `XDspActivate`, the title's command.
-    let (stream, command) = unsafe { (&mut *stream, &*command) };
-    let frames = stream.frames as usize;
-    let channels = stream.channels as usize;
+    // SAFETY: a stream from `XDspActivate`, the title's command. Shared because
+    // worker threads may still be running the stream's previous block.
+    let (s, command) = unsafe { (&*stream, &*command) };
+    let frames = s.frames as usize;
+    let channels = s.channels as usize;
+    let samples = frames * channels;
+    let status = s.status.get();
+    // SAFETY: only the title's submitting thread writes `submitted`.
+    let next = unsafe { std::ptr::read_volatile(&raw const (*status).submitted) }.wrapping_add(1);
 
-    if stream.kind == CONVOLUTION {
-        for ch in 0..channels {
-            stream.convolvers[ch].process_block(
-                command.input,
-                command.output,
-                ch * frames,
-                command.gains[ch],
-                stream.plan,
-                &mut stream.scratch,
-            );
+    // Copy input now because `input` may alias `output` and the title may reuse it.
+    let input = if s.kind == CONVOLUTION && !command.input.is_null() {
+        let mut block = s
+            .spare
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_default();
+        block.resize(samples, 0.0);
+        for (i, dst) in block.iter_mut().enumerate() {
+            // SAFETY: caller's input buffer holds `frames * channels` floats.
+            *dst = unsafe { command.input.add(i).read_unaligned() };
         }
-    } else if !command.output.is_null() {
-        // SAFETY: the title's output buffer holds one block of the stream.
-        unsafe { std::ptr::write_bytes(command.output, 0, frames * channels) };
-    }
+        Some(block)
+    } else {
+        None
+    };
 
-    let status = &mut *stream.status;
-    let next = status.submitted.wrapping_add(1);
+    let job = Job {
+        stream: s,
+        input,
+        gains: command.gains,
+        output: command.output,
+        ticket: next,
+    };
+
     // SAFETY: the status block is read by title code on other threads.
-    unsafe {
-        std::ptr::write_volatile(&mut status.submitted, next);
-        std::ptr::write_volatile(&mut status.result, S_OK);
-        std::ptr::write_volatile(&mut status.completed, next);
-    }
+    unsafe { std::ptr::write_volatile(&raw mut (*status).submitted, next) };
     if !ticket.is_null() {
         // SAFETY: optional out parameter.
         unsafe { ticket.write(next) };
     }
+
+    if s.asynchronous {
+        if s.in_flight.fetch_add(1, Ordering::AcqRel) != 0 {
+            let late = LATE.fetch_add(1, Ordering::Relaxed);
+            if late < 5 {
+                tracing::warn!(
+                    ticket = next,
+                    "audio DSP: a block submitted while the stream's previous one still runs"
+                );
+            }
+        }
+        let workers = workers();
+        let sent = workers[s.id as usize % workers.len()]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(job);
+        if let Err(back) = sent {
+            run(back.0);
+        }
+    } else {
+        run(job);
+    }
     S_OK
+}
+
+fn run(job: Job) {
+    let Job {
+        stream,
+        input,
+        gains,
+        output,
+        ticket,
+    } = job;
+    // SAFETY: see `Job`.
+    let s = unsafe { &*stream };
+    let frames = s.frames as usize;
+    let channels = s.channels as usize;
+    {
+        let mut engine = s.engine.lock().unwrap_or_else(|e| e.into_inner());
+        let Engine {
+            convolvers,
+            scratch,
+        } = &mut *engine;
+        if s.kind == CONVOLUTION {
+            let in_ptr = input.as_ref().map_or(std::ptr::null(), Vec::as_ptr);
+            for ch in 0..channels {
+                convolvers[ch].process_block(
+                    in_ptr,
+                    output,
+                    ch * frames,
+                    gains[ch],
+                    s.plan,
+                    scratch,
+                );
+            }
+        } else if !output.is_null() {
+            // SAFETY: the title's output buffer holds one block of the stream.
+            unsafe { std::ptr::write_bytes(output, 0, frames * channels) };
+        }
+    }
+    if let Some(block) = input {
+        s.spare
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(block);
+    }
+    let status = s.status.get();
+    // SAFETY: the status block is read by title code on other threads; the
+    // output is written before `completed` says so.
+    unsafe {
+        std::ptr::write_volatile(&raw mut (*status).result, S_OK);
+        std::sync::atomic::fence(Ordering::Release);
+        std::ptr::write_volatile(&raw mut (*status).completed, ticket);
+    }
+    if s.asynchronous {
+        s.in_flight.fetch_sub(1, Ordering::Release);
+    }
 }
 
 pub(crate) fn module() -> HleModule {

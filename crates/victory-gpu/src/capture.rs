@@ -1161,7 +1161,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
 
         let worker = super::AsyncCaptureWorker::new(|| FENCE.load(Ordering::Acquire));
-        let rows = vec![0x10, 0x20, 0x30, 0xff].repeat(4 * 4);
+        let rows = [0x10, 0x20, 0x30, 0xff].repeat(4 * 4);
         worker.enqueue(super::CaptureJob::Pixels {
             flown: 15,
             folder: dir.clone(),

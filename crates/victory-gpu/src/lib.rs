@@ -15,6 +15,26 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+#![allow(
+    dead_code,
+    unused_assignments,
+    clippy::approx_constant,
+    clippy::assertions_on_constants,
+    clippy::doc_lazy_continuation,
+    clippy::drop_non_drop,
+    clippy::field_reassign_with_default,
+    clippy::large_enum_variant,
+    clippy::manual_checked_ops,
+    clippy::not_unsafe_ptr_arg_deref,
+    clippy::question_mark,
+    clippy::too_many_arguments,
+    clippy::unnecessary_literal_unwrap,
+    clippy::unnecessary_sort_by,
+    clippy::unusual_byte_groupings,
+    clippy::while_let_loop,
+    clippy::wrong_self_convention
+)]
+
 #[cfg(windows)]
 mod ambient;
 #[cfg(windows)]

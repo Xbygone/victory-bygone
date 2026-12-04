@@ -6225,7 +6225,7 @@ fn blame_stale(stale: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) 
 /// title memory read, took `us`.
 #[cfg(feature = "diagnostics")]
 fn blamed(why: usize, us: u64) {
-    let (named, refused) = std::mem::replace(&mut *BLAMED.lock().unwrap_or_else(|e| e.into_inner()), (None, ""));
+    let (named, refused) = std::mem::take(&mut *BLAMED.lock().unwrap_or_else(|e| e.into_inner()));
     let (key, at) = match (why, named) {
         (WHY_READ | WHY_STALE, Some(named)) => named,
         (WHY_READ, None) => (("a host copy of what a copy done on the card wrote", refused, 0, 0, 0), 0),
@@ -8553,11 +8553,10 @@ impl Host {
         };
         if need_resize {
             let size = total.max(1).next_multiple_of(FETCH_SHRINK_TARGET);
-            if let Some(fresh) = self.internal_shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size)) {
-                if let Some((old, _, _)) = f.buffer.replace(fresh) {
+            if let Some(fresh) = self.internal_shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size))
+                && let Some((old, _, _)) = f.buffer.replace(fresh) {
                     retire_com_async(BatchBuf(old));
                 }
-            }
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
@@ -8908,11 +8907,10 @@ impl Host {
             };
             if need_resize {
                 let size = total.max(1).next_multiple_of(FETCH_SHRINK_TARGET);
-                if let Some(fresh) = self.internal_shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size)) {
-                    if let Some((old, _, _)) = work.fetched.replace(fresh) {
+                if let Some(fresh) = self.internal_shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size))
+                    && let Some((old, _, _)) = work.fetched.replace(fresh) {
                         retire_com_async(BatchBuf(old));
                     }
-                }
             }
             let Some((fetched, data, _)) = &work.fetched else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
@@ -12073,7 +12071,6 @@ impl HostList {
         #[cfg(not(feature = "diagnostics"))]
         {
             let _ = name;
-            return;
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -14042,11 +14039,10 @@ fn join_fronts(
         let covered = vec![!front.has_post_write_refresh];
         let mut spans = Vec::with_capacity(front.copies.len());
         for c in front.copies {
-            if c.pre_from < c.pre_to {
-                if let Some(shadow) = c.shadow {
+            if c.pre_from < c.pre_to
+                && let Some(shadow) = c.shadow {
                     spans.push((shadow, c.pre_from, c.pre_to));
                 }
-            }
         }
         return (spans, covered);
     }

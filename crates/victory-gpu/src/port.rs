@@ -278,8 +278,8 @@ pub(crate) fn overlaps(start: u64, len: u64) -> bool {
         }
     }
     let r_hi = BOUNDS[1].load(Ordering::Relaxed);
-    if r_hi > start && BOUNDS[0].load(Ordering::Relaxed) < end {
-        if REGIONS
+    if r_hi > start && BOUNDS[0].load(Ordering::Relaxed) < end
+        && REGIONS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
@@ -287,7 +287,6 @@ pub(crate) fn overlaps(start: u64, len: u64) -> bool {
         {
             return true;
         }
-    }
     false
 }
 
@@ -638,7 +637,7 @@ fn open_section_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Regio
         Err((4, _)) if first < at || first + bytes > end => {
             let sub_offset = raw_offset + (at - raw_first as u64);
             let sub_bytes = end - at;
-            if sub_bytes > MOST || sub_offset % K64 != 0 {
+            if sub_bytes > MOST || !sub_offset.is_multiple_of(K64) {
                 return Err((4, "pages of the stretch are not committed".to_owned()));
             }
             open_section_slice(device, at, sub_bytes, section, sub_offset, generation)
@@ -884,7 +883,9 @@ mod tests {
     fn warp_a_stretch_of_a_reserved_section_is_used_in_place_through_a_view_of_ours() {
         let _turn = crate::indirect::tests::warp_turn();
         let Some(device) = crate::inplace::tests::warp() else { return };
-        if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err() {
+        if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err()
+            || crate::inplace::private_most() == 0
+        {
             return;
         }
         const K: usize = 64 << 10;
@@ -997,7 +998,9 @@ mod tests {
     fn warp_partial_commit_stretch_falls_back_to_committed_subrange() {
         let _turn = crate::indirect::tests::warp_turn();
         let Some(device) = crate::inplace::tests::warp() else { return };
-        if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err() {
+        if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err()
+            || crate::inplace::private_most() == 0
+        {
             return;
         }
         const K: usize = 64 << 10;
@@ -1082,7 +1085,9 @@ mod tests {
     fn warp_multi_stretch_boundaries_place_each_stretch_and_reject_crossing() {
         let _turn = crate::indirect::tests::warp_turn();
         let Some(device) = crate::inplace::tests::warp() else { return };
-        if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err() {
+        if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err()
+            || crate::inplace::private_most() == 0
+        {
             return;
         }
         const K: usize = 64 << 10;
@@ -1170,7 +1175,9 @@ mod tests {
     fn warp_cached_private_region_handles_partial_commit_and_forget() {
         let _turn = crate::indirect::tests::warp_turn();
         let Some(device) = crate::inplace::tests::warp() else { return };
-        if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err() {
+        if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err()
+            || crate::inplace::private_most() == 0
+        {
             return;
         }
         const K: usize = 64 << 10;

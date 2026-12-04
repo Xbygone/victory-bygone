@@ -913,11 +913,10 @@ pub(crate) fn shared_scratch(host: &Host, size: u64) -> Option<ID3D12Resource> {
     }
     let buffer = host.internal_uav_buffer(class)?;
     crate::host::name(&buffer, || format!("gpu detile scratch {class:#x}"));
-    if class <= MAX_RETAINED {
-        if let Some((_, old)) = slot.0.replace((class, buffer.clone())) {
+    if class <= MAX_RETAINED
+        && let Some((_, old)) = slot.0.replace((class, buffer.clone())) {
             crate::host::retire(old);
         }
-    }
     Some(buffer)
 }
 
@@ -1861,14 +1860,13 @@ fn execute_compute_batch_owned(
                         chunk.clear();
                     }
                     detiler.reclaim_completed();
-                    if let Some(oldest) = detiler.ring.oldest_fence() {
+                    {
+                        let oldest = detiler.ring.oldest_fence()?;
                         TELEMETRY[6].fetch_add(1, Ordering::Relaxed);
                         if !detiler.wait_fence(oldest) {
                             return None;
                         }
                         detiler.reclaim_completed();
-                    } else {
-                        return None;
                     }
                 }
             }
@@ -1962,14 +1960,13 @@ pub(crate) fn execute_compute_batch(
                         chunk.clear();
                     }
                     detiler.reclaim_completed();
-                    if let Some(oldest) = detiler.ring.oldest_fence() {
+                    {
+                        let oldest = detiler.ring.oldest_fence()?;
                         TELEMETRY[6].fetch_add(1, Ordering::Relaxed);
                         if !detiler.wait_fence(oldest) {
                             return None;
                         }
                         detiler.reclaim_completed();
-                    } else {
-                        return None;
                     }
                 }
             }

@@ -149,7 +149,16 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File {
+            files,
+            archive: std::path::Path::new(&name)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default(),
+        },
+    );
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -281,6 +290,7 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    archive: String,
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -2023,6 +2033,36 @@ fn execute_with_scratch(
         )
         .map_err(|hr| fail(hr, "copying"));
     }
+    if options & ZLIB != 0 && bc == 0 && options & MEMORY_SOURCE == 0 {
+        // SAFETY: a file object we created; the title keeps it open.
+        let archive = &unsafe { &*request.source.cast::<Instance<File>>() }.state.archive;
+        if let Some(bytes) = replacement(archive, request.offset) {
+            if bytes.len() <= size {
+                let n = bytes.len();
+                into_destination_with(
+                    request,
+                    size,
+                    &mut scratch.pages,
+                    &mut scratch.bounce,
+                    timing,
+                    |out, _| {
+                        out[..n].copy_from_slice(bytes);
+                        out[n..].fill(0);
+                        Ok(out.len())
+                    },
+                )
+                .map_err(|hr| fail(hr, "a replacement stream"))?;
+                return Ok(());
+            }
+            tracing::warn!(
+                archive,
+                offset = request.offset,
+                replacement = bytes.len(),
+                destination_size = size,
+                "dstorage: replacement stream larger than destination buffer"
+            );
+        }
+    }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = match prefetched {
         Some(bytes) => bytes,
@@ -2081,6 +2121,73 @@ fn execute_with_scratch(
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// Stream replacement entry for `VICTORY_REPLACE_STREAMS`.
+struct Replacement {
+    archive: String,
+    offset: u64,
+    bytes: Vec<u8>,
+    served: AtomicBool,
+}
+
+static REPLACEMENTS: std::sync::LazyLock<Vec<Replacement>> =
+    std::sync::LazyLock::new(load_replacements);
+
+fn load_replacements() -> Vec<Replacement> {
+    let Some(spec) = std::env::var_os("VICTORY_REPLACE_STREAMS") else {
+        return Vec::new();
+    };
+    let spec = spec.to_string_lossy().into_owned();
+    let mut table = Vec::new();
+    for entry in spec.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+        let parsed = entry.split_once('=').and_then(|(key, path)| {
+            let (archive, offset) = key.split_once('@')?;
+            Some((
+                archive.trim().to_ascii_lowercase(),
+                offset.trim().parse::<u64>().ok()?,
+                path.trim(),
+            ))
+        });
+        let Some((archive, offset, path)) = parsed else {
+            tracing::warn!(entry, "dstorage: replacement entry is not archive@offset=path");
+            continue;
+        };
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                tracing::info!(
+                    archive,
+                    offset,
+                    path,
+                    size = bytes.len(),
+                    "dstorage: replacement stream loaded"
+                );
+                table.push(Replacement {
+                    archive,
+                    offset,
+                    bytes,
+                    served: AtomicBool::new(false),
+                });
+            }
+            Err(error) => tracing::warn!(path, %error, "dstorage: replacement file unreadable"),
+        }
+    }
+    table
+}
+
+fn replacement(archive: &str, offset: u64) -> Option<&'static [u8]> {
+    let r = REPLACEMENTS
+        .iter()
+        .find(|r| r.offset == offset && r.archive == archive)?;
+    if !r.served.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            archive,
+            offset,
+            size = r.bytes.len(),
+            "dstorage: replacement stream served"
+        );
+    }
+    Some(&r.bytes)
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream

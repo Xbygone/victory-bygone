@@ -101,7 +101,7 @@ pub const DXR_NORMALS_WORDS: u32 = 33_554_432;
 #[inline]
 pub fn pack_oct_normal_u32(nx: f32, ny: f32, nz: f32) -> u32 {
     let len2 = nx * nx + ny * ny + nz * nz;
-    if !(len2 > 1e-20) || !len2.is_finite() {
+    if !len2.is_finite() || len2 <= 1e-20 {
         return DXR_NORMALS_FALLBACK;
     }
     let inv_len = len2.sqrt().recip();

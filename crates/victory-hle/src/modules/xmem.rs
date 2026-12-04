@@ -2726,6 +2726,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         let mut ops: Vec<Op> = Vec::new();
         let mut group_pages = 0usize;
         let mut touched = std::collections::HashSet::new();
+        #[allow(clippy::explicit_counter_loop)]
         for &(to, from) in &pages[at..] {
             // A page the group changes already, or one it would be mapped
             // from: after it.
@@ -4630,8 +4631,8 @@ mod tests {
         let first_pages = first_sec.pages;
         drop(first_sec);
         assert_eq!(XMemFreePhysicalPages(first_pages, pages[..first_pages].as_ptr()), 1);
-        assert!(page_table().pages.get(&pages[0]).is_none());
-        assert!(page_table().pages.get(&pages[n - 1]).is_some());
+        assert!(!page_table().pages.contains_key(&pages[0]));
+        assert!(page_table().pages.contains_key(&pages[n - 1]));
         drop(last_sec);
         assert_eq!(
             XMemFreePhysicalPages(n - first_pages, pages[first_pages..].as_ptr()),

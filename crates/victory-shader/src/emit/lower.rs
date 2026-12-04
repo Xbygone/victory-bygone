@@ -3101,9 +3101,8 @@ impl<'a> Lower<'a> {
                 );
             }
             for sub in &rl.direct_normals {
-                if !self.direct_normal_fetch.contains_key(&sub.fetch_site) {
-                    self.direct_normal_fetch
-                        .insert(sub.fetch_site, (rl.rq_group, sub.negate));
+                if let std::collections::hash_map::Entry::Vacant(e) = self.direct_normal_fetch.entry(sub.fetch_site) {
+                    e.insert((rl.rq_group, sub.negate));
                     for &ds in &sub.dead_fetch_sites {
                         self.direct_normal_dead.insert(ds);
                     }
@@ -13641,11 +13640,10 @@ impl<'a> Lower<'a> {
     fn unpack_f16_half(&mut self, x: V, high: bool) -> V {
         let c = self.cur;
         let use_cache = super::rdna_fp16_opt_on() && !f16_nearest_on();
-        if use_cache && let Some(&(lo, hi)) = self.fp16_halves.get(&(c, x)) {
-            if let Some(f) = if high { hi } else { lo } {
+        if use_cache && let Some(&(lo, hi)) = self.fp16_halves.get(&(c, x))
+            && let Some(f) = if high { hi } else { lo } {
                 return f;
             }
-        }
         let h = if high {
             let k16 = self.s.m.i32(16);
             self.s.m.bin(c, Bin::LShr, x, k16)
@@ -18405,9 +18403,9 @@ mod tests {
         // src0_sel=WORD_0 (4) << 16, src1_sel=WORD_0 (4) << 24.
         // Read v2 via v_readfirstlane_b32 + s_cmp + s_cbranch so v2 is live.
         let run = |dst_sel: u32, dst_unused: u32| {
-            let w0 = (0x32u32 << 25) | (2u32 << 17) | (0u32 << 9) | 0xF9;
+            let w0 = ((0x32u32 << 25) | (2u32 << 17)) | 0xF9;
             let w1 = (4u32 << 24) | (4u32 << 16) | (dst_unused << 11) | (dst_sel << 8);
-            let read_v2 = (0x3Fu32 << 25) | (0u32 << 17) | (0x02u32 << 9) | (256 + 2); // v_readfirstlane_b32 s0, v2
+            let read_v2 = (0x3Fu32 << 25) | (0x02u32 << 9) | (256 + 2); // v_readfirstlane_b32 s0, v2
             let cmp_s0 = 0xBF00_8000u32; // s_cmp_eq_u32 s0, 0
             let br = 0xBF84_0001u32; // s_cbranch_scc0 +1 (over first s_endpgm)
             let words = [w0, w1, read_v2, cmp_s0, br, S_ENDPGM, S_ENDPGM];

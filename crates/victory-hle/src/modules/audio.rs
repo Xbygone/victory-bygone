@@ -74,6 +74,7 @@ struct SlabCache {
 }
 
 impl SlabCache {
+    #[allow(clippy::declare_interior_mutable_const)]
     const EMPTY: SlabCache = SlabCache {
         seq: AtomicU64::new(0),
         apu: AtomicU32::new(0),
@@ -553,6 +554,7 @@ struct Xma {
 }
 
 impl Xma {
+    #[allow(clippy::declare_interior_mutable_const)]
     const EMPTY: Xma = Xma {
         array: 0,
         voices: Vec::new(),

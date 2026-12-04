@@ -1650,7 +1650,12 @@ mod tests {
         if !dxc.exists() {
             return None;
         }
-        let file = std::env::temp_dir().join(format!("victory-interp-{}.dxil", std::process::id()));
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let file = std::env::temp_dir().join(format!(
+            "victory-interp-{}-{seq}.dxil",
+            std::process::id()
+        ));
         std::fs::write(&file, container).ok()?;
         let out = std::process::Command::new(dxc)
             .arg("-dumpbin")
@@ -4024,7 +4029,7 @@ mod barycentric_tests {
         // VOPC v_cmp_lt_f32_e32 vcc_lo, 0.5 (0xF0), v0: op=0x01, vsrc1=0, src0=0xF0
         // Encoding: 0111110 (0x7C) | op(8)<<17 | vsrc1(8)<<9 | src0(9)
         let mut w = words;
-        w[2] = 0x7C00_0000 | (0x01 << 17) | (0 << 9) | 0xF0;
+        w[2] = (0x7C00_0000 | (0x01 << 17)) | 0xF0;
         let shader = pixel_with_inputs(&w, 1 << 8, &[element("SV_Position", 3, 0)]).unwrap();
         let (features, _) = parts(&shader);
         assert_ne!(features & 0x4000, 0, "expected WAVE_OPS feature bit for quadOp");

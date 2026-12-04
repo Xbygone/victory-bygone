@@ -1848,8 +1848,8 @@ pub(crate) fn premap_range_with_write(
             if m.evict_dead_copy(page) {
                 touched_dir = true;
             }
-            if m.copy_of(page).is_none() {
-                if m.map(page) {
+            if m.copy_of(page).is_none()
+                && m.map(page) {
                     crate::watch::wrote(m.entry(page) as usize, 8);
                     if m.pages.contains_key(&page) {
                         m.bring(page, page + 1);
@@ -1857,7 +1857,6 @@ pub(crate) fn premap_range_with_write(
                     mapped += 1;
                     touched_dir = true;
                 }
-            }
             if writable && !m.pages.contains_key(&page) && let Some(n) = m.copy_of(page) {
                 m.opens(page * PAGE);
                 let shadow = m.copies[n].clone();

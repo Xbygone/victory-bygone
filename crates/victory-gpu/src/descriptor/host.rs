@@ -1178,9 +1178,141 @@ fn neutral() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
+const OCCLUSION_SIZE: (u64, u32) = (128, 72);
+const OCCLUSION_FAR_DEPTH: f32 = 1.0e6;
+
+fn occlusion_far_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OCCLUSION_FAR").is_none_or(|v| v != "0"))
+}
+
+fn is_occlusion_image(view: &View) -> bool {
+    const TEXTURE2D: u32 = 4;
+    let (format, dimension, size) = match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            (desc[0], desc[1], crate::resource::placed_size(resource))
+        }
+        View::Shader(resource, Some(desc)) if *resource != 0 => {
+            (desc[0], desc[1], crate::resource::texture_size(*resource as crate::object::This))
+        }
+        _ => return false,
+    };
+    dimension == TEXTURE2D
+        && DXGI_FORMAT(crate::resource::pc_format(format) as i32) == DXGI_FORMAT_R32_FLOAT
+        && size == Some(OCCLUSION_SIZE)
+}
+
+fn far_occlusion() -> Option<&'static ID3D12Resource> {
+    static TEX: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    TEX.get_or_init(|| {
+        let host = host()?;
+        let device = &host.device;
+        let (width, height) = (OCCLUSION_SIZE.0 as u32, OCCLUSION_SIZE.1);
+        let pitch = 4 * width;
+        let (from, data) = host.upload_buffer(u64::from(pitch) * u64::from(height))?;
+        unsafe {
+            for texel in 0..(width * height) as usize {
+                std::ptr::copy_nonoverlapping(OCCLUSION_FAR_DEPTH.to_le_bytes().as_ptr(), data.add(4 * texel), 4);
+            }
+            let mut made: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: u64::from(width),
+                        Height: height,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R32_FLOAT,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut made,
+                )
+                .ok()?;
+            let made = made?;
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).ok()?;
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&made),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&from),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R32_FLOAT,
+                            Width: width,
+                            Height: height,
+                            Depth: 1,
+                            RowPitch: pitch,
+                        },
+                    },
+                },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&made),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                        StateAfter: D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                    }),
+                },
+            };
+            list.ResourceBarrier(&[barrier]);
+            list.Close().ok()?;
+            let submitted: ID3D12CommandList = windows::core::Interface::cast(&list).ok()?;
+            host.queue().ExecuteCommandLists(&[Some(submitted)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+            host.queue().Signal(&fence, 1).ok()?;
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).ok()?;
+            crate::host::name(&made, || "far depth stand-in for pending CPU occlusion image".to_owned());
+            Some(made)
+        }
+    })
+    .as_ref()
+}
+
+fn far_occlusion_srv(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    if !occlusion_far_on() {
+        return None;
+    }
+    let (texture, host) = far_occlusion().zip(host())?;
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_FLOAT,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+        },
+    };
+    // SAFETY: a slot of our heap, a live texture.
+    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    Some(texture.clone())
+}
+
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
 /// view is a 2D texture's or an array's; else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    if is_occlusion_image(view)
+        && let Some(tex) = far_occlusion_srv(at)
+    {
+        return Some(tex);
+    }
     const TEXTURE2D: u32 = 4;
     const TEXTURE2D_ARRAY: u32 = 5;
     let dimension = match view {
@@ -2923,9 +3055,8 @@ impl HostHeap {
             && want_n < too_long;
         let mut granted = min_n;
         let mut found = if try_want {
-            pool.find(want_n).map(|first| {
+            pool.find(want_n).inspect(|_first| {
                 granted = want_n;
-                first
             })
         } else {
             None
@@ -4509,15 +4640,23 @@ impl HostHeap {
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
         let prev_slot = CURRENT_SLOT.replace(Some(index));
-        let made = make_twinned_info(view, self.at(index), self.twin(index));
+        let made = if !self.sampler && matches!(view, View::Sampler(..) | View::ConsoleSampler(..)) {
+            None
+        } else {
+            make_twinned_info(view, self.at(index), self.twin(index))
+        };
         CURRENT_SLOT.set(prev_slot);
         let mut put_done = false;
-        let (kept, same_twin, is_window) = match made {
+        let (mut kept, same_twin, is_window) = match made {
             Some((kept, same_twin, is_window)) => (Some(kept), same_twin, is_window),
             None => (None, false, false),
         };
         if kept.is_none() {
-            if let Some(kind) = cached_null_kind(view)
+            if is_occlusion_image(view)
+                && let Some(tex) = far_occlusion_srv(self.at(index))
+            {
+                kept = Some(Some(tex));
+            } else if let Some(kind) = cached_null_kind(view)
                 && self.copy_cached_null(index, kind)
             {
                 put_done = true;
@@ -4769,12 +4908,11 @@ impl HostHeap {
 
     /// The raw twin of slot `index` is a null view again.
     fn clear_twin(&self, index: u32) {
-        if self.twins.clear_if_set(index as usize) {
-            if !self.copy_cached_null(self.raw + index, 1) {
+        if self.twins.clear_if_set(index as usize)
+            && !self.copy_cached_null(self.raw + index, 1) {
                 null_buffer_view(self.at(self.raw + index));
                 self.put(self.raw + index);
             }
-        }
     }
 
     /// Returns the immutable CPU-only handle for a pre-built null descriptor:
@@ -6407,7 +6545,7 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let made = if later {
+            let made = if later || (!self.sampler && matches!(view, View::Sampler(..) | View::ConsoleSampler(..))) {
                 None
             } else {
                 let prev_slot = CURRENT_SLOT.replace(Some(index));
@@ -6415,13 +6553,17 @@ impl HostHeap {
                 CURRENT_SLOT.set(prev_slot);
                 res
             };
-            let (kept, same_twin, is_window) = match made {
+            let (mut kept, same_twin, is_window) = match made {
                 Some((kept, same_twin, is_window)) => (Some(kept), same_twin, is_window),
                 None => (None, false, false),
             };
             let mut put_done = false;
             if kept.is_none() && !self.sampler {
-                if let Some(raw_buf) = cached_null_kind(&view)
+                if is_occlusion_image(&view)
+                    && let Some(tex) = far_occlusion_srv(self.at(index))
+                {
+                    kept = Some(Some(tex));
+                } else if let Some(raw_buf) = cached_null_kind(&view)
                     && self.copy_cached_null(index, raw_buf)
                 {
                     put_done = true;
@@ -6943,12 +7085,32 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
             let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
             Some((data as u64, len))
         }
-        View::Placed(_, resource, desc) if resource[0] == 1 => Some((
-            u64::from(desc[10]) | u64::from(desc[11]) << 32,
-            u64::from(resource[4]) | u64::from(resource[5]) << 32,
-        )),
+        View::Placed(_, resource, desc) if resource[0] == 1 => {
+            let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            Some((
+                u64::from(desc[10]) | u64::from(desc[11]) << 32,
+                if width == 0 { placed_width(view) } else { width },
+            ))
+        }
         _ => None,
     }
+}
+
+/// Width fallback for placed buffer views whose resource description has
+/// width == 0 (used by `CS_Prop_BatchCull` / `CS_Tree_BatchCull` UAV outputs).
+fn placed_width(view: &View) -> u64 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_BY_VIEW").is_none_or(|v| v != "0"));
+    if !on {
+        return 0;
+    }
+    let View::Placed(_, _, desc) = view else {
+        return 0;
+    };
+    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    buffer_range(view)
+        .filter(|&(start, bytes)| bytes != 0 && start >= base)
+        .map_or(0, |(start, bytes)| start - base + bytes)
 }
 
 /// Whether a buffer view is brought up to date in the host copy its slot
@@ -7948,6 +8110,7 @@ fn make_twinned_with_copy(
             let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+            let len = if len == 0 { placed_width(view) } else { len };
             if len == 0 {
                 return None;
             }
@@ -10747,7 +10910,7 @@ mod dynamic_pool_tests {
         // BTreeMap waiting queue preserves deferred slots across arbitrary 64-bit frames.
         let mut waiting: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
         waiting.entry(due).or_default().push(7);
-        let not_ready = waiting.first_key_value().is_some_and(|(&f, _)| f <= due - 1);
+        let not_ready = waiting.first_key_value().is_some_and(|(&f, _)| f < due);
         assert!(!not_ready);
         let ready = waiting.first_key_value().is_some_and(|(&f, _)| f <= due);
         assert!(ready);

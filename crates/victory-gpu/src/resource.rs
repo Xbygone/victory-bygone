@@ -3384,9 +3384,7 @@ fn promote_clamped(memory: Option<[u64; 4]>) {
         guard
             .take_recent(REPROMOTE_BATCH)
             .into_iter()
-            .filter_map(|(addr, wanted_first, start)| {
-                crate::object::add_ref_alive(addr as This).then(|| (Held(addr as This), wanted_first, start))
-            })
+            .filter(|&(addr, _wanted_first, _start)| crate::object::add_ref_alive(addr as This)).map(|(addr, wanted_first, start)| (Held(addr as This), wanted_first, start))
             .collect()
     };
     let mut promoted = 0u64;
@@ -3823,7 +3821,7 @@ fn sweep_targets_and_twins_at(current_frame: u64) {
         let guard = m.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
-            .filter_map(|&at| crate::object::add_ref_alive(at as This).then(|| Held(at as This)))
+            .filter(|&&at| crate::object::add_ref_alive(at as This)).map(|&at| Held(at as This))
             .collect()
     };
     if candidates.is_empty() {
@@ -4893,6 +4891,21 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     }
     let r = resource(this);
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
+}
+
+/// A texture's width and height (`None` for buffers).
+#[cfg(windows)]
+pub(crate) fn texture_size(this: This) -> Option<(u64, u32)> {
+    let (_, d) = texture_memory(this)?;
+    Some((d.width, d.height))
+}
+
+/// [`texture_size`] of a texture placed with the description `desc`.
+#[cfg(windows)]
+pub(crate) fn placed_size(desc: &[u32; 14]) -> Option<(u64, u32)> {
+    // SAFETY: 56 bytes in the description's layout (as `placed_bytes`).
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    (d.dimension != BUFFER).then_some((d.width, d.height))
 }
 
 /// A buffer's host memory and size; `None` for textures.

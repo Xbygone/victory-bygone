@@ -54,7 +54,7 @@ pub fn run(
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let mut prepared = victory_loader::prepare(&original)?;
+    let prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
@@ -78,6 +78,13 @@ pub fn run(
         image.base(),
         image.info().image_base
     );
+    if let Ok(dir) = std::env::var("VICTORY_FIDELITYFX") {
+        let dir = dir.trim();
+        if !dir.is_empty() && dir != "0" {
+            victory_hle::modules::fidelityfx::use_host_dir(Path::new(dir))
+                .map_err(|e| anyhow::anyhow!("VICTORY_FIDELITYFX={dir}: {e}"))?;
+        }
+    }
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {

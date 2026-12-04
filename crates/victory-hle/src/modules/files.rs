@@ -164,6 +164,7 @@ const STACK_MODE: usize = 32;
 
 /// NUL-terminated UTF-16 path buffer: stack-backed for common lengths, heap
 /// fallback for long paths.
+#[allow(clippy::large_enum_variant)]
 enum WideBuf {
     Stack { buf: [u16; STACK_WIDE], len: usize },
     Heap(Vec<u16>),
@@ -1021,7 +1022,7 @@ mod tests {
         assert!(!may_overlap_title_memory(out.as_ptr(), out.len()), "stack buffers skip kernel_writing");
         assert!(!may_overlap_title_memory(std::ptr::null(), 16));
         assert!(!may_overlap_title_memory(out.as_ptr(), 0));
-        let heap = vec![0u8; 64];
+        let heap = Box::new([0u8; 64]);
         assert!(may_overlap_title_memory(heap.as_ptr(), heap.len()), "non-stack buffers remain eligible");
         let handle = file.as_raw_handle().cast();
         assert_ne!(ReadFile(handle, out.as_mut_ptr(), 10, &mut n, std::ptr::null_mut()), 0);

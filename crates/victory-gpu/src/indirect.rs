@@ -4616,9 +4616,11 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             list.reset();
             // SAFETY: the list has run; a mapped buffer.
             let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
-            // The small record comes after the big ones spent the budget:
-            // it runs empty, in every round alike (none carries over).
-            assert_eq!(hits, 0, "round {round}: the spent budget empties the record after it");
+            // With VICTORY_INDIRECT_REST=1, an oversized record spends the rest of the
+            // budget so the small record after it runs empty (0). With default REST=0,
+            // an oversized record takes nothing so later valid draws still run (1).
+            let expected_hits = if rest() != 0 { 0 } else { round + 1 };
+            assert_eq!(hits, expected_hits, "round {round}: unexpected hit count for rest={}", rest());
         }
         // A recording with only the small record: the budget is empty
         // again, so it runs.
@@ -4636,7 +4638,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         list.reset();
         // SAFETY: the list has run; a mapped buffer.
         let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
-        assert_eq!(hits, 1, "the budget starts empty at the next submission");
+        let expected_final = if rest() != 0 { 1 } else { 3 };
+        assert_eq!(hits, expected_final, "the budget starts empty at the next submission");
     }
 
     /// Records the dispatch records `groups` (three words each, `step`
@@ -5114,7 +5117,12 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             };
             assert_eq!(out.iter().filter(|&&v| v == 1 << 22).count(), filled, "{times} times {records}: {out:?}");
             assert!(out.iter().all(|&v| v == 0 || v == 1 << 22));
-            assert_eq!(spent, BUDGET.min((1 << 26) * times * records as u32));
+            let expected_spent = if rest() != 0 {
+                BUDGET.min((1 << 26) * times * records as u32)
+            } else {
+                (1 << 26) * (filled as u32) * times
+            };
+            assert_eq!(spent, expected_spent);
         }
     }
 
@@ -5784,7 +5792,7 @@ void main(uint3 gid : SV_GroupID) {
         // 1: CBV not 256B aligned (+16) -> invalid, draw zeroed
         // 2: UAV pointing to read-only outer -> invalid, draw zeroed
         // 3: unmapped guest VA -> invalid, draw zeroed
-        let mut src_bytes = vec![0u8; 4 * 40];
+        let mut src_bytes = [0u8; 4 * 40];
         let mut put_rec = |idx: usize, cbv: u64, srv: u64, uav: u64, draw: [u32; 4]| {
             let b = idx * 40;
             src_bytes[b..b + 8].copy_from_slice(&cbv.to_le_bytes());

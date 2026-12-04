@@ -1295,11 +1295,10 @@ fn demote_overlapping_gpu_only(start: u64, len: u64, skip_id: u64, reason: &'sta
     {
         let watched = GPU_ONLY_WATCHED.read().unwrap_or_else(|e| e.into_inner());
         for &(s_start, s_end, s_id, ref weak) in watched.iter() {
-            if s_id != skip_id && s_start < end && s_end > start {
-                if let Some(shadow) = weak.upgrade() {
+            if s_id != skip_id && s_start < end && s_end > start
+                && let Some(shadow) = weak.upgrade() {
                     hits.push(shadow);
                 }
-            }
         }
     }
     if hits.is_empty() {
@@ -4018,7 +4017,7 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
 /// 12 MB this way and finds 80,000 runs.
 fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
-    if at % 4 == 0 && title.len() % 4 == 0 && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.
         return unsafe { word_runs_avx2(title, held) };
     }
@@ -4101,7 +4100,7 @@ fn word_runs_put_with_gap(
     coalesce_gap: usize,
 ) -> Vec<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
-    if at % 4 == 0 && title.len() % 4 == 0 && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.
         return unsafe { word_runs_put_avx2(title, held, coalesce_gap) };
     }
@@ -4906,11 +4905,10 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// Resolves `VICTORY_WINDOW_BUDGET_MB`: explicit `0` disables the budget cap,
 /// a positive integer overrides it, and unset defaults to 512 MiB (`ARCH-05`).
 fn resolve_window_budget_mb(env: Option<&str>, limited_ram: bool) -> Option<u64> {
-    if let Some(raw) = env {
-        if let Ok(v) = raw.trim().parse::<u64>() {
+    if let Some(raw) = env
+        && let Ok(v) = raw.trim().parse::<u64>() {
             return (v > 0).then_some(v);
         }
-    }
     let _ = limited_ram;
     Some(512)
 }
@@ -6597,9 +6595,9 @@ impl Shadow {
                 let fused = crate::host::words_under()
                     && under_fused()
                     && !crate::host::upcheck::on()
-                    && at % 4 == 0
-                    && lo % 4 == 0
-                    && n % 4 == 0
+                    && at.is_multiple_of(4)
+                    && lo.is_multiple_of(4)
+                    && n.is_multiple_of(4)
                     && {
                         if left.fetch_sub(most, Ordering::Relaxed) >= most {
                             true
@@ -9004,7 +9002,7 @@ mod land_tests {
             });
             let mut now = vec![0u8; LEN];
             for round in 1..200u32 {
-                for block in (0..BLOCKS).filter(|b| (*b as u32 * 5 + round) % 3 != 0) {
+                for block in (0..BLOCKS).filter(|b| !(*b as u32 * 5 + round).is_multiple_of(3)) {
                     for i in (block * PIECE / 4 + 3..(block + 1) * PIECE / 4).step_by(4) {
                         now[i * 4..i * 4 + 4].copy_from_slice(&(round << 20 | i as u32).to_le_bytes());
                     }
@@ -9579,6 +9577,46 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     spans
 }
 
+/// As [`find`] with no length, for a root view a shader only reads (a root
+/// constant buffer or shader resource view). Outside buffer objects an
+/// address with less than [`root_reach`] left in its 4 MiB cell gets a
+/// window over the cell's line so vehicle paint/mesh root views crossing a
+/// 4 MiB boundary read live title memory instead of zeros (black bodywork /
+/// missing panels).
+pub(crate) fn find_root(address: u64) -> Option<Arc<Shadow>> {
+    let reach = root_reach();
+    let line = (address | (WINDOW - 1)).saturating_add(1);
+    if reach == 0 || address.saturating_add(reach) <= line {
+        return find(address, 1);
+    }
+    let in_buffer = buffers_read().range(..=(address, usize::MAX)).rev().take(64).any(|(_, e)| e.end > address);
+    if in_buffer {
+        return find(address, 1);
+    }
+    loose(address, address.checked_add(1)?, true, false, reach)
+}
+
+fn root_reach() -> u64 {
+    static REACH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *REACH.get_or_init(|| {
+        let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let kb = number("VICTORY_ROOT_REACH_KB").unwrap_or(1024);
+        let reach = if kb == 0 { 0 } else { (kb.min(4096) << 10).next_multiple_of(64 << 10) };
+        tracing::info!(reach_kb = reach >> 10, "root views near a 4 MiB line get a window over it (VICTORY_ROOT_REACH_KB)");
+        reach
+    })
+}
+
+fn ask_window(address: u64, end: u64, reach: u64) -> (u64, u64) {
+    let (cell, len) = window_of(address, end, WINDOW);
+    let line = cell + WINDOW;
+    if reach == 0 || len != WINDOW || address.saturating_add(reach) <= line {
+        return (cell, len);
+    }
+    let reach = reach.min(WINDOW);
+    (line - reach, 2 * reach)
+}
+
 /// The copy of the innermost title buffer holding `[address, address +
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
@@ -9803,7 +9841,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     None
                 };
                 drop(map);
-                let shadow = loose(address, end, len <= 1, any)?;
+                let shadow = loose(address, end, len <= 1, any, 0)?;
                 if let Some((cell_start, cell_end)) = loose_span
                     && shadow.span() == (cell_start, WINDOW)
                 {
@@ -9822,7 +9860,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose(address, end, len <= 1, any, 0);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -10347,7 +10385,7 @@ fn create_loose_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
             (on_card, data, Some(card), false, 0)
         }
         None => {
-            if let Some((buffer, data)) = window_mapped_for_cap(len, DEFAULT_WINDOW_BAR_MB << 20) {
+            if let Some((buffer, data)) = window_mapped_for(len) {
                 crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
                 (buffer, data, None, true, 0)
             } else if let Some(placed) = crate::port::place_for_window(start, len, true) {
@@ -10382,10 +10420,10 @@ fn create_loose_shadow(start: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Option<Arc<Shadow>> {
     let (cell, cell_len) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
-    let use_tails = unsized_ask && tails();
+    let named = if unsized_ask { ask_window(address, end, reach) } else { window_of(address, end, window()) };
+    let use_tails = unsized_ask && reach == 0 && tails();
     let use_holder = any && fine() && !unsized_ask;
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| note_loose_hit(shadow, address, end, unsized_ask);

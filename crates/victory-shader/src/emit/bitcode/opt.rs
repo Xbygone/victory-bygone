@@ -1668,8 +1668,7 @@ impl Module {
             && let V::Const(bc) = cargs[1]
             && let Const::Aggregate(bf) = &self.consts[bc as usize].1
             && bf.len() >= 4
-        {
-            if let (
+            && let (
                 Const::Int(lo),
                 Const::Int(hi),
                 Const::Int(space),
@@ -1686,7 +1685,6 @@ impl Module {
                     && (*lo == i64::from(super::super::shader::SLOT_STRIDES)
                         || *lo == i64::from(super::super::shader::SLOT_TABLE_STRIDES));
             }
-        }
         (true, is_stride_srv)
     }
 

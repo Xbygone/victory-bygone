@@ -1,76 +1,58 @@
-# VIctory-Bygone (`bygone-v19`) — Pure Native 1080p + Hardware DXR 1.1 (AMD RDNA 4 / 16 GB RAM)
+# VIctory-Bygone (`bygone-v21`) — FSR 4.1.2 1080p + Hardware DXR 1.1 + Async Audio (AMD RDNA 4 / 16 GB RAM)
 
-**VIctory-Bygone** is a performance- and memory-focused **GPL-3.0** fork of [Marvisak/VIctory](https://github.com/Marvisak/VIctory), built on top of [maren-halv/VIctory-Fast](https://github.com/maren-halv/VIctory-Fast) and community optimizations, tailored specifically for **Pure Native 1080p (`1920x1080`, `1:1` internal render scale)** with **Hardware DirectX Raytracing (DXR Tier 1.1 `RayQuery`)**, **zero FSR / zero Frame Generation**, and **long-session 16 GB system RAM stability** on **AMD RDNA 4** (`Radeon RX 9060 XT / 9070 / 9070 XT`).
+**VIctory-Bygone** is a clean-room, performance- and memory-focused **GPL-3.0** fork of [Marvisak/VIctory](https://github.com/Marvisak/VIctory), built on top of [maren-halv/VIctory-Fast](https://github.com/maren-halv/VIctory-Fast) and community contributions, tuned for **1080p (`1920x1080`) output** with **AMD FidelityFX Super Resolution 4.1.2 (Super Resolution only — zero Frame Generation)**, **Hardware DirectX Raytracing (DXR Tier 1.1 `RayQuery`)**, **asynchronous multi-threaded audio offload**, **ReBAR VRAM offloading**, and **16 GB system RAM stability** on **AMD RDNA 4** (`Radeon RX 9060 XT / 9070 / 9070 XT`).
 
-> **Legal & Asset Policy**
+> **Legal, Clean-Room & Asset Policy**
 >
-> **This repository contains zero copyrighted game files, executables, DLLs, shaders, textures, audio, keys, or personal paths.** You must supply your own legally obtained dump outside this repository. Licensed under **GNU General Public License v3.0** ([LICENSE](LICENSE)).
+> **This repository is an independent clean-room interoperability runtime.** It contains **zero** copyrighted title assets, executables, DLLs, shaders, textures, audio, encryption keys, title-specific dumps, or personal paths. Users must supply their own legally obtained copy outside this repository. All external SDK binaries (such as official AMD FidelityFX SDK DLLs) stay outside git. Licensed under **GNU General Public License v3.0** ([LICENSE](LICENSE)).
 
 ---
 
-## What's New in `bygone-v19` (Zero-Leak Long-Session Stability)
+## What's New in `bygone-v21`
 
-### 1. Fixed `+22 MB/s` Retired `memory.rs` Arena VRAM + RAM Commit Leak (`descriptor/host.rs`, `shadow.rs`)
-- **Root Cause:** When `memory.rs` retired emptied 16 MiB `by_address` UAV arenas and replaced their `copies[n]` slot with the 4 KiB null UAV, `HostHeap::raw_page_views()` skipped all indices `< run.populated`. As a result, `HostHeap::kept` retained an `ID3D12Resource` COM reference to **every retired 16 MiB `D3D12_HEAP_TYPE_DEFAULT` arena forever** (~6.4 GB leaked across 6 minutes → guaranteed OOM crash after ~4 minutes on 16 GB RAM).
-- **Fix:**
-  - `RawPageRun` now tracks per-slot `buffers: Vec<usize>` (`ID3D12Resource::as_raw()`) and rewrites any slot whose buffer changed, immediately releasing retired arena COM references from `HostHeap::kept`.
-  - `shadow::by_address()` now checks live `WINDOW_CARD_BYTES` instead of a monotonic never-decremented `USED` counter.
-  - Added 16 GB RAM (`compact_host_ram()`) split-floor commit thresholds in `residency.rs` and critical-commit `send::SPARE` pressure trimming in `host/send.rs`.
-- **Result (360-second / 6-minute open-world stress test):**
-  - **398 arenas (~6.4 GB)** rotated and 100% reclaimed cleanly.
-  - **`VRAM local`:** `7,476 MB -> 7,412 MB` (**0 MB leaked**, flat line across 6 full minutes).
-  - **`RAM private` (Commit):** `18,498 MB -> 18,845 MB` (flat, down from `24.6 GB` OOM crash).
-  - **`CPU preparing` / `copying back`:** `22.3 ms` / `0.6 MB` (`VICTORY_PORT_EXPAND=3`, 3.2× faster prep and 25× less copyback).
-  - **`0` crashes, `0` `ERROR` lines, `0` `0x8007000E`, `0` dropped draws.**
+### 1. Asynchronous Audio Offload (`apu.rs`, `dsp.rs`) — Eliminates Crackling / Popping
+- **Root Cause:** Opus decoding (`xapu.dll`) and partitioned FFT convolution reverb (`chad.dll`) previously executed synchronously on the title's audio mixer thread, starving the mixer and causing audible crackling/popping under heavy CPU load.
+- **Fix:** Ported dedicated high-priority (`THREAD_PRIORITY_HIGHEST`) worker threads with strict per-stream ordering:
+  - `VICTORY_APU_ASYNC=1` (`VICTORY_APU_THREADS=4`): offloads Opus decode, sample-rate conversion, and PCM conversion off the mixer thread.
+  - `VICTORY_DSP_ASYNC=1` (`VICTORY_DSP_THREADS=2`): offloads FFT overlap-add convolution reverb with reusable zero-allocation scratch buffers.
 
----
+### 2. ReBAR VRAM Offloading for 16 GB System RAM (`shadow.rs`, `host/send.rs`)
+- **Fix:** Lifted the cold-allocation `640 MiB` cap in `create_loose_shadow` to honor `VICTORY_WINDOWS_BAR_MB` (still strictly guarded by `< 80%` dedicated VRAM usage) and enabled `VICTORY_SEND_BAR=1`.
+- Moves `~1.5–2.5 GB` of loose GPU shadow windows and staging uploads out of 16 GB System RAM (`SHR`) into empty Dedicated ReBAR VRAM (`BAR`) on 16 GB GPUs.
 
-## Highlights from `bygone-v18`
+### 3. PC Keyboard & Mouse + Runtime Stream Replacement (`gameinput.rs`, `dstorage.rs`)
+- **Click-to-Lock PC KB/M (`VICTORY_KBM=1`, `VICTORY_MOUSE_AUTOLOCK=1`, `VICTORY_INPUT_LATCH=1`):**
+  - Full 26-key PC layout, click-to-lock mouse look (`F2` / `` ` `` toggle, `Esc` / `P` auto-unlock, ADS sensitivity multiplier, vehicle toggle), and 65 ms low-FPS tap latching so quick inputs are never dropped.
+- **In-Memory Stream Replacement (`VICTORY_REPLACE_STREAMS`):**
+  - Allows overriding zlib streams in memory (e.g., PC button-prompt icon tables) without modifying any files on disk.
 
-### 1. Pure Native 1080p (`1:1` Render Scale) — Zero FSR, Zero Frame Generation
-- **100% FSR-Free & FrameGen-Free Codebase:** Removed `fsr_4k.rs`, `fidelityfx.rs`, `fsr_fg.rs`, FidelityFX DLL hooks, and all `VICTORY_FSR_*` / `VICTORY_FRAMEGEN_*` paths so nothing interferes with native rendering or temporal history.
-- **True `1920x1080` Internal Rendering (`VICTORY_OUTPUT=1920x1080`, `VICTORY_RENDER_SCALE=1.0`):**
-  - Patches the output size (`+0x224352b`), back-buffer pool check (`+0x247af25`), and the Series X internal render-scale constant (`+0x28f1e78`, `2/3 -> 1.0`).
-  - Eliminates the blurry `1280x720` internal downscale, temporal ghosting / double silhouettes behind characters, and washed-out lighting caused by mismatched `2/3` console upscaling.
-- **Clean 1080p Display & Swapchain:** `VICTORY_DISPLAY_MODE=1920x1080` reports native 1080p to the title, with `DXGI_MWA_NO_ALT_ENTER` preventing DXGI exclusive-fullscreen freezes on `Alt+Enter`.
+### 4. FSR 4.1.2 Super Resolution (`1080p` Output, Zero FrameGen) & Anti-Flicker (`fidelityfx.rs`, `descriptor/host.rs`, `draw.rs`, `shadow.rs`)
+- **FSR 4.1.2 Super Resolution:** Renders at `1280x720` (`VICTORY_FFX_SCALE=0.667`) and upscales temporally to `1920x1080` (`VICTORY_UPSCALER=7`, `provider="4.1.2"`), with **zero Frame Generation** paths.
+- **Anti-Flicker & RDNA 4 Stability:**
+  - `VICTORY_OCCLUSION_FAR`: 128×72 `R32_FLOAT` (`1.0e6`) stand-in for pending CPU occlusion textures (prevents geometry popping/flicker).
+  - `VICTORY_PLACED_BY_VIEW` + `VICTORY_SNAPSHOT_UAV_TABLES`: fixes zero-width culling UAVs and record-time descriptor races.
+  - `find_root` 4 MiB cell bridge (`VICTORY_ROOT_REACH_KB=1024`): fixes missing panels / dark bodywork on dynamic geometry.
+  - AMD `amdxc64.dll` guard: never calls `CreateSampler` inside the CBV/SRV/UAV view heap.
+  - `VICTORY_TEXTURE_BUDGET_MB=4096`: cuts texture eviction churn 5× on 16 GB VRAM cards.
 
-### 2. Native Hardware DXR Tier 1.1 Ray Tracing + AMD RDNA 4 Wave32
-- **Hardware `RayQuery` Acceleration (`VICTORY_NATIVE_RT=1`, `VICTORY_BVH_BUILDER=0`, `VICTORY_AMBIENT=0`):**
-  - Replaces slow software compute BVH traversal (`~10–11 FPS`, `~85 ms` GPU busy) with native D3D12 DXR Tier 1.1 hardware ray tracing (`tier=11`, `ID3D12Device5`), achieving full indoor/outdoor Series X lighting parity (`missing_blas=0`, `normals_oom=0`).
-- **AMD RDNA 4 Wave32 Shader Lowering (`VICTORY_RDNA_WAVE32=2`, `VICTORY_SHADER_OPT=127`, `VICTORY_LEGACY_MUL_PLAIN=1`, `VICTORY_LDS_INIT_HOIST=1`):**
-  - Tuned DXIL emission for RDNA 4 Wave32 occupancy, plain IEEE mul/fmad, and clean water/compute LDS initialization.
-- **GPU Compute Detiler & BCPack Decoder:** Offloads tiled texture detiling and BCPack decompression onto D3D12 compute queues.
-
-### 3. 16 GB RAM Zero-OOM & High-Throughput GPU/CPU Pipeline
-- **Eliminated Per-Frame `VICTORY_SEND_OWN` Upload Churn:**
-  - `VICTORY_PORT_CONSTANTS=1` + `VICTORY_PORT_EXPAND=2` + `VICTORY_INPLACE_PRIVATE_MB=256` places eligible 64-bit view/private buffers in-place, cutting `VICTORY_SEND_OWN` from **`121.9 MB/frame (23.2 ms, 3.3 allocs/f)`** down to **`~25 MB/frame (2.26 ms, 0.0 allocs/f)`** (10× faster).
-  - `VICTORY_SEND_SPARE_MB=160` prevents per-frame `CreateCommittedResource` allocation/eviction storms.
-- **Mode-2 Tripwired GPU-Only Copyback (`VICTORY_GPU_ONLY_COPYBACK=2`):** Cuts GPU→CPU readback traffic from `18.4 MB/f` down to `3.3–6.6 MB/f`.
-- **Balanced 16 GB RAM / 16 GB VRAM Residency:**
-  - `VICTORY_CARD_BUFFERS_MIN_KB=64`, `VICTORY_CARD_BUFFERS_MB=2048`, `VICTORY_TEXTURE_BUDGET_MB=2560`, `VICTORY_LEVELS_ON_DEMAND=1`, `VICTORY_WINDOW_KB=512`, `VICTORY_CARD_AWAKE=0`.
-  - Keeps Windows 11 commit flat (`~21.7 GB` total commit, `~11.2 GB` working set, `~10.1 / 15.4 GB` dedicated VRAM) with **zero `0x8007000E` OOM errors**.
-- **Parallel Recording & Submission:** `VICTORY_THIN=1`, `VICTORY_JOIN_PARTS=8`, `VICTORY_UPLOAD_AHEAD=1`, `VICTORY_RELAY=2`, `VICTORY_RELAY_COPY=1`, `VICTORY_PORT_RT=1`, `VICTORY_PORT_DESCRIPTORS=1`, `VICTORY_PORT_GUARD=1`, `VICTORY_PORT_JOURNAL=1`.
-
-### 4. In-Game Performance HUD & Live Debug Menu (`F3` / `F4`)
-- **`F3`:** Cycles HUD (`Off -> Compact -> Full`: FPS, 1% Low, frametime graph, RAM/VRAM usage).
-- **`F4`:** Live arrow-key debug menu (HUD scale/corner, live `VICTORY_AMBIENT` slider, stats reset).
+### 5. Zero-Leak Long-Session Stability (from `bygone-v19`)
+- Fixed the `+22 MB/s` retired `memory.rs` 16 MiB arena COM reference leak in `descriptor/host.rs` (`RawPageRun` per-slot buffer tracking) and live `WINDOW_CARD_BYTES` accounting in `shadow.rs`.
+- Verified **0 MB VRAM leak** across 360-second (6-minute) continuous stress tests (`398` rotated arenas / `6.4 GB` reclaimed cleanly).
 
 ---
 
-## Verified Benchmark Results (Real Open World — Series X Mode)
+## Verified Benchmark Results (Series X Mode — 1080p Output)
 
-**Test System:** AMD Ryzen 5 7500X3D (6C/12T) • AMD Radeon RX 9060 XT (16 GB VRAM, RDNA 4, DXR Tier 1.1) • **16 GB System RAM** • Windows 11 x64 (`1920x1080`)
+**Test System:** AMD Ryzen 5 7500X3D (6C/12T) • AMD Radeon RX 9060 XT (16 GB VRAM, RDNA 4, ReBAR, DXR Tier 1.1) • **16 GB System RAM** • Windows 11 x64 (`1920x1080`)
 
-| Metric | Before (Software BVH, `1280x720` upscaled) | After (`bygone-v18`, True Native `1920x1080` + DXR 1.1) |
+| Metric | Baseline (Software BVH) | `bygone-v21` (FSR 4.1.2 `1080p` + DXR 1.1 + Async Audio + BAR) |
 |---|---|---|
-| **3D Render Resolution** | `1280x720` (temporal ghosting) | **True `1920x1080` (`1:1`, zero ghosting)** |
-| **Ray Tracing Backend** | Software Compute BVH (`VICTORY_BVH_BUILDER=1`) | **Hardware DXR Tier 1.1 (`VICTORY_NATIVE_RT=1`)** |
-| **Heavy Indoor Open World (Jason's House)** | `10.7–11.8 FPS` (`85–93 ms/f`) | **`21.0–21.5 FPS` (`46.5–47.7 ms/f`, `p1 13.8 FPS`)** |
-| **GPU Utilization** | `~47%` (CPU starved) | **`84–87%`** (`0.0 ms` CPU wait on GPU) |
-| **`VICTORY_SEND_OWN` Upload Overhead** | `121.9 MB/f` (`23.2 ms`, `3.3 allocs/f`) | **`25.5 MB/f` (`2.26 ms`, `0.0 allocs/f`)** |
-| **GPU→CPU Readback (`copying back`)** | `18.4 MB/f` (`21.4 ms`) | **`3.3–6.6 MB/f` (`9.6–11.2 ms`)** |
-| **16 GB RAM Commit / VRAM** | `~21–24 GB` commit | **`~21.7 GB` flat commit / `10.1 GB` VRAM (`0` `0x8007000E`)** |
-| **Pipelines Dropped (Warm Cache)** | `0` | **`0` (`25,782` shaders pre-translated)** |
+| **Output / Upscaler** | `1280x720` console upscale | **`1920x1080` via FSR 4.1.2 (`1280x720 -> 1920x1080`, 0 FrameGen)** |
+| **Ray Tracing Backend** | Software Compute BVH | **Hardware DXR Tier 1.1 (`VICTORY_NATIVE_RT=1`)** |
+| **Heavy Indoor Scene** | `10.7–11.8 FPS` (`85–93 ms/f`) | **`23.0+ FPS` (`~43.5 ms/f`, `85%` GPU busy)** |
+| **Audio Pipeline** | Synchronous on mixer thread (crackling) | **Async 4T Opus + 2T FFT Reverb (`0` mixer stalls)** |
+| **VRAM / Long-Session Leak** | `+22 MB/s` OOM crash in ~4 min | **0 MB leaked (`0` `0x8007000E`, `0` errors)** |
+| **Texture Eviction Churn** | `3,375 MB` evicted | **`130–666 MB` (`VICTORY_TEXTURE_BUDGET_MB=4096`)** |
 
 ---
 
@@ -81,23 +63,17 @@
 cargo build --release --locked -p victory
 ```
 
-### 2. Pre-Translate Shaders (One-Time, Recommended)
-```powershell
-$env:VICTORY_CACHE_DIR = "$env:LOCALAPPDATA\VIctory\cache-bygone-dxr1080"
-$env:VICTORY_NATIVE_RT = "1"
-$env:VICTORY_RDNA_WAVE32 = "2"
-$env:VICTORY_LEGACY_MUL_PLAIN = "1"
-$env:VICTORY_SHADER_OPT = "127"
-$env:VICTORY_LDS_INIT_HOIST = "1"
-.\target\release\victory.exe shaders --jobs 10 "<path-to-your-game-dir>"
-```
+### 2. Optional: AMD FidelityFX SDK 2.4.0 Super Resolution DLLs
+Place official `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll` (from AMD GPUOpen FidelityFX SDK 2.4.0) in a `fidelityfx\` folder next to `victory.exe` (outside git) and point `VICTORY_FIDELITYFX` to it.
 
-### 3. Recommended Series X Native 1080p + DXR 1.1 Launch Profile (16 GB RAM)
+### 3. Recommended Series X `1080p` Launch Profile (16 GB RAM / 16 GB VRAM)
 ```bat
 set VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-bygone-dxr1080
 set VICTORY_OUTPUT=1920x1080
 set VICTORY_DISPLAY_MODE=1920x1080
-set VICTORY_RENDER_SCALE=1.0
+set VICTORY_UPSCALER=7
+set VICTORY_FFX_SCALE=0.667
+set VICTORY_FIDELITYFX=%~dp0fidelityfx
 set VICTORY_BORDERLESS=1
 set VICTORY_FRAME_INTERVAL_MS=0
 
@@ -110,40 +86,19 @@ set VICTORY_LEGACY_MUL_PLAIN=1
 set VICTORY_SHADER_OPT=127
 set VICTORY_LDS_INIT_HOIST=1
 
-set VICTORY_GPU_DETILE=0
-set VICTORY_GPU_BCPACK=0
-set VICTORY_GPU_ONLY_COPYBACK=2
-set VICTORY_PORT_RT=1
-set VICTORY_PORT_CONSTANTS=1
-set VICTORY_PORT_EXPAND=3
-set VICTORY_INPLACE_PRIVATE_MB=1024
-set VICTORY_PORT_DESCRIPTORS=1
-set VICTORY_PORT_GUARD=1
-set VICTORY_PORT_JOURNAL=1
-set VICTORY_SEND_OWN=1
-set VICTORY_SEND_SPARE_MB=128
+set VICTORY_APU_ASYNC=1
+set VICTORY_DSP_ASYNC=1
+set VICTORY_WINDOWS_BAR_MB=2560
+set VICTORY_SEND_BAR=1
+set VICTORY_INPLACE_PRIVATE_MB=256
+set VICTORY_TEXTURE_BUDGET_MB=4096
 set VICTORY_CARD_BUFFERS_MIN_KB=64
-set VICTORY_CARD_BUFFERS_MB=1536
-set VICTORY_TEXTURE_BUDGET_MB=2048
-set VICTORY_LEVELS_ON_DEMAND=1
-set VICTORY_TEXTURE_NO_WAIT=1
-set VICTORY_RELAY=2
-set VICTORY_WIDE_BACK=1
-set VICTORY_CARD_REHASH_RUNS=1
-set VICTORY_JOIN_COPIES=1
-set VICTORY_INDIRECT_WINDOW=1
-set VICTORY_RELAY_COPY=1
-set VICTORY_CARD_STEPS=2
-set VICTORY_INDIRECT_BATCH=2
-set VICTORY_MAP_THREADS=1
-set VICTORY_TITLE_PRIORITIES=0
-set VICTORY_CARD_AWAKE=0
-set VICTORY_SHOW_AFTER=1
+set VICTORY_CARD_BUFFERS_MB=1280
 set VICTORY_THIN=1
-set VICTORY_JOIN_PARTS=8
-set VICTORY_UPLOAD_AHEAD=1
-set VICTORY_WINDOW_KB=512
-set VICTORY_PIPELINE_WAIT_MS=50
+set VICTORY_THIN_ORDER=0
+set VICTORY_KBM=1
+set VICTORY_MOUSE_AUTOLOCK=1
+set VICTORY_INPUT_LATCH=1
 set VICTORY_LOG=warn
 
 victory.exe run "<path-to-your-title.exe>" --console series-x --execute
@@ -155,7 +110,7 @@ victory.exe run "<path-to-your-title.exe>" --console series-x --execute
 
 Licensed under **GNU General Public License v3.0** ([LICENSE](LICENSE)).
 
-Built upon the work of the VIctory open-source community:
+Built upon the open-source VIctory community:
 - **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)** — core loader, HLE runtime, D3D12 backend, and shader recompiler.
-- **[maren-halv/VIctory-Fast](https://github.com/maren-halv/VIctory-Fast)** — Native DXR 1.1 `RayQuery` backend, RDNA 4 Wave32 lowering, GPU compute detiler & BCPack, Mode-2 tripwired copyback, `VICTORY_PORT_EXPAND`, `resolution.rs`, and F3/F4 live HUD.
-- **ReTerryDavis/ReVIctory**, **lobomfz/VIctory-xmem**, **eikkapine/victory-amd**, **fxceless**, and all upstream VIctory contributors.
+- **[maren-halv/VIctory-Fast](https://github.com/maren-halv/VIctory-Fast)** — Native DXR 1.1 `RayQuery` backend, RDNA 4 Wave32 lowering, GPU compute detiler & BCPack, Mode-2 copyback, `VICTORY_PORT_EXPAND`, and F3/F4 live HUD.
+- **ReVIctory contributors** — async Opus/DSP audio offload (`PR #37`), `find_root` cell bridge (`PR #41`), and AMD `amdxc64.dll` sampler guard (`PR #24`).

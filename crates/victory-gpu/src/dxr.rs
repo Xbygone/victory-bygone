@@ -967,14 +967,13 @@ impl<B: Clone> SlabAllocator<B> {
         'search: for (slab_idx, slot) in self.slabs.iter().enumerate() {
             let Some(slab) = slot.as_ref() else { continue };
             for (free_idx, &(_, range_size)) in slab.free.iter().enumerate() {
-                if range_size >= need {
-                    if best.is_none_or(|(_, _, best_sz)| range_size < best_sz) {
+                if range_size >= need
+                    && best.is_none_or(|(_, _, best_sz)| range_size < best_sz) {
                         best = Some((slab_idx, free_idx, range_size));
                         if range_size == need {
                             break 'search;
                         }
                     }
-                }
             }
         }
         if let Some((slab_idx, free_idx, _)) = best {
@@ -1079,14 +1078,13 @@ impl<B: Clone> SlabAllocator<B> {
             }
             let Some(slab) = slot.as_ref() else { continue };
             for (free_idx, &(_, range_size)) in slab.free.iter().enumerate() {
-                if range_size >= need {
-                    if best.is_none_or(|(_, _, best_sz)| range_size < best_sz) {
+                if range_size >= need
+                    && best.is_none_or(|(_, _, best_sz)| range_size < best_sz) {
                         best = Some((slab_idx, free_idx, range_size));
                         if range_size == need {
                             break 'search;
                         }
                     }
-                }
             }
         }
         if let Some((slab_idx, free_idx, _)) = best {
@@ -1170,11 +1168,10 @@ impl<B: Clone> SlabAllocator<B> {
             let empty = slot
                 .as_ref()
                 .is_some_and(|s| s.used == 0 && s.free.is_empty());
-            if empty && !self.retired.iter().any(|r| r.slice.slab_idx == idx) {
-                if let Some(slab) = slot.take() {
+            if empty && !self.retired.iter().any(|r| r.slice.slab_idx == idx)
+                && let Some(slab) = slot.take() {
                     out.push((slab.buffer, slab.size));
                 }
-            }
         }
         out
     }
@@ -3331,7 +3328,7 @@ pub(crate) fn log_stats(frames: f64) {
 
 /// Sentinel guest key for the shared valid 0-instance empty TLAS used whenever
 /// a shader binds a null (`Location = 0`) RTAS SRV.
-const EMPTY_TLAS_KEY: u64 = u64::MAX & !0xFF;
+const EMPTY_TLAS_KEY: u64 = !0xFF;
 
 /// Ensures `guest_va` has a stable host TLAS slot of at least `min_bytes`.
 pub(crate) fn ensure_tlas_slot(guest_va: u64, min_bytes: u64) -> Option<(u64, ID3D12Resource)> {
@@ -4720,7 +4717,7 @@ fn probe_bvh_bounds(va: u64, hint_bytes: u64) -> Option<(u64, u64)> {
             bytes = unpacked;
         }
     }
-    if bytes < 128 || bytes > MAX_PACKED_BVH_BYTES {
+    if !(128..=MAX_PACKED_BVH_BYTES).contains(&bytes) {
         return None;
     }
     // Use exact `num_elements` when header looks unpacked; otherwise conservative upper bound
@@ -5898,8 +5895,8 @@ fn record_static_upgrades(
     let mut max_scratch = AS_ALIGN;
     let mut sum_scratch = 0u64;
     let mut verts_pair: Option<(ID3D12Resource, ID3D12Resource)> = None;
-    if !rebuild_batch.is_empty() && batch_bytes > 0 {
-        if let (Some((upload_buf, upload_ptr)), Some((verts_buf, verts_gpu))) = (
+    if !rebuild_batch.is_empty() && batch_bytes > 0
+        && let (Some((upload_buf, upload_ptr)), Some((verts_buf, verts_gpu))) = (
             sub.ensure_upgrade_upload(host, batch_bytes),
             sub.ensure_upgrade_verts(host, batch_bytes),
         ) {
@@ -5973,7 +5970,6 @@ fn record_static_upgrades(
                 verts_pair = Some((upload_buf, verts_buf));
             }
         }
-    }
     if prepared.is_empty() && normals_only_batch.is_empty() {
         return None;
     }
@@ -10554,7 +10550,7 @@ mod tests {
         ];
         // id_byte: canonical [0,1,2] is i=1, j=2 -> (2<<2)|1 = 0x09; rotated [1,2,0] is i=2, j=0 -> (0<<2)|2 = 0x02.
         // Real console BVH4 LeafRehydration nodes NEVER set bit 7 of dw12; tri1 presence is prim1 != u32::MAX.
-        let n0 = make_node(v, (0 << 8) | 1, 0, 1, 0x09 | (0x09 << 8));
+        let n0 = make_node(v, 1, 0, 1, 0x09 | (0x09 << 8));
         // Geometry 2 (non-opaque, leaving geometry 1 empty), sparse prim0=5 (rotated), prim1=2 (canonical).
         let n1 = make_node(v, 2 << 8, 5, 2, 0x02 | (0x09 << 8));
         let dump = pack_dump(2, 128, 2, &[n0, n1]);
@@ -10589,7 +10585,7 @@ mod tests {
     #[test]
     fn decode_mixed_opacity_in_same_geom_is_non_opaque() {
         let v = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]];
-        let n0 = make_node(v, (0 << 8) | 1, 0, 0, 0x09);
+        let n0 = make_node(v, 1, 0, 0, 0x09);
         let n1 = make_node(v, 0 << 8, 1, 0, 0x09);
         let dump = pack_dump(2, 64, 2, &[n0, n1]);
 
@@ -10610,7 +10606,7 @@ mod tests {
             [1.0, 0.0, 3.0],
             [1.0, 1.0, 3.0],
         ];
-        let exact = make_node(ceil_v, (0 << 8) | 1, 0, 1, 0x09 | (0x09 << 8));
+        let exact = make_node(ceil_v, 1, 0, 1, 0x09 | (0x09 << 8));
         let norm_only = decode_static_bvh4_nodes(0x3000, 1, &pack_dump(1, 64, 1, &[exact]))
             .expect("single-geom opaque static BLAS must still extract normals");
         assert!(!norm_only.needs_blas_rebuild, "frame-0 exact BLAS must not force a full BLAS rebuild");
@@ -10624,7 +10620,7 @@ mod tests {
         assert_eq!(norm_only.normals_data[1], expected_down);
 
         // Absent tri1 (dw14 == u32::MAX, as LeafRehydration emits for 1-triangle leaves): only prim0 decoded.
-        let single_tri = make_node(ceil_v, (0 << 8) | 1, 0, u32::MAX, 0x09 | (0x09 << 8));
+        let single_tri = make_node(ceil_v, 1, 0, u32::MAX, 0x09 | (0x09 << 8));
         let single_norm = decode_static_bvh4_nodes(0x3001, 1, &pack_dump(1, 64, 1, &[single_tri]))
             .expect("single-tri node must decode prim0 only");
         assert!(!single_norm.needs_blas_rebuild);
@@ -10633,7 +10629,7 @@ mod tests {
 
         // Same single opaque geometry, but PrimitiveIndex swapped -> must perform full BLAS rebuild.
         let v = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]];
-        let swapped = make_node(v, (0 << 8) | 1, 1, 0, 0x09 | (0x09 << 8));
+        let swapped = make_node(v, 1, 1, 0, 0x09 | (0x09 << 8));
         let upg = decode_static_bvh4_nodes(0x3000, 1, &pack_dump(1, 64, 1, &[swapped]))
             .expect("reordered prims must upgrade");
         assert!(upg.needs_blas_rebuild);
@@ -10724,7 +10720,7 @@ mod tests {
 
         // Multi-geom allocation + retirement + drain reclaims both pools back to 0.
         let (go_multi, do_multi) = state.alloc_normals_slices(4, 250).expect("multi-geom alloc");
-        assert!(go_multi >= DXR_NORMALS_GEOM_BASE && go_multi < DXR_NORMALS_DATA_BASE);
+        assert!((DXR_NORMALS_GEOM_BASE..DXR_NORMALS_DATA_BASE).contains(&go_multi));
         assert!(do_multi >= DXR_NORMALS_DATA_BASE);
         assert_eq!(state.geom_pool.allocated_words(), 4);
         assert_eq!(state.data_pool.allocated_words(), 350);
@@ -11023,8 +11019,8 @@ mod tests {
         assert_eq!(tlas_meta_base(EMPTY_TLAS_KEY), 0);
         let b1 = tlas_meta_base(0x1_0000_1000);
         let b2 = tlas_meta_base(0x1_0000_2000);
-        assert!(b1 >= 1 && b1 < victory_shader::emit::DXR_NORMALS_GEOM_BASE);
-        assert!(b2 >= 1 && b2 < victory_shader::emit::DXR_NORMALS_GEOM_BASE);
+        assert!((1..victory_shader::emit::DXR_NORMALS_GEOM_BASE).contains(&b1));
+        assert!((1..victory_shader::emit::DXR_NORMALS_GEOM_BASE).contains(&b2));
         assert_ne!(b1, b2);
         assert_eq!(tlas_meta_base(0x1_0000_1000), b1);
     }
@@ -12203,9 +12199,9 @@ mod tests {
         // Mirrors `EXTRACT_BVH4_HLSL`'s `untransform_vert` against `LeafRehydration.ll` /
         // `PT_WriteInstances` forward compression: `v_bvh = (M^T * v_obj - center) * scale`
         // -> exact inverse `v_obj = M * (v_bvh / scale + center)`.
-        let r0 = [0.65328145f32, -0.65328145, 0.382683426];
-        let r1 = [0.756834865f32, 0.549728036, -0.353553385];
-        let r2 = [0.0205980688f32, 0.520598054, 0.853553355];
+        let r0 = [0.65328145f32, -0.65328145, 0.382_683_43];
+        let r1 = [0.756_834_86_f32, 0.549_728_04, -0.353_553_38];
+        let r2 = [0.020_598_069_f32, 0.520_598_05, 0.853_553_35];
         // Verify M is orthonormal (rows unit length & mutually orthogonal).
         let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         assert!((dot(r0, r0) - 1.0).abs() < 1e-5);

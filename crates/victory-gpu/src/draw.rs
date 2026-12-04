@@ -1421,6 +1421,7 @@ impl DenseRanges {
 type InPlaceSlot = (std::sync::Weak<crate::shadow::Shadow>, u64, Option<(u64, u64)>);
 
 /// Descriptor-derived references belong to the heap that produced them.
+#[derive(Default)]
 pub(crate) struct BufferSweep {
     passes: u64,
     ranges: DenseRanges,
@@ -1435,17 +1436,6 @@ pub(crate) struct BufferSweep {
     shadow_spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
 }
 
-impl Default for BufferSweep {
-    fn default() -> Self {
-        Self {
-            passes: 0,
-            ranges: DenseRanges::default(),
-            in_place: Default::default(),
-            unwatched: Default::default(),
-            shadow_spans: Vec::new(),
-        }
-    }
-}
 
 #[cfg(test)]
 impl<T> HeapRanges<T> {
@@ -1730,7 +1720,7 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .map_or(u64::MAX, |mb| mb << 20)
     });
     let shadow = if srv {
-        crate::shadow::find(address, 1)?
+        crate::shadow::find_root(address)?
     } else {
         crate::shadow::find_any(address, 1 << 16)?
     };
@@ -3482,7 +3472,7 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
+                let Some(ready) = self.memory_ready(list, t, compute, use_) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     self.last_drop_reason = Some(DropReason::NoSlots);
                     return false;
@@ -3672,7 +3662,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         {
             let n = BIND_DIAG[4].fetch_add(1, Ordering::Relaxed) + 1;
-            if n % 200_000 == 0 {
+            if n.is_multiple_of(200_000) {
                 let hits = BIND_DIAG[0].swap(0, Ordering::Relaxed);
                 let misses = BIND_DIAG[1].swap(0, Ordering::Relaxed);
                 let tbl_ms = BIND_DIAG[2].swap(0, Ordering::Relaxed) as f64 / 1e6;
@@ -3846,7 +3836,7 @@ impl State {
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
-                let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+                let shadow = address.and_then(|a| crate::shadow::find_root(a).map(|s| (a, s)));
                 let Some(index) = self.alloc_dynamic(heap, host, 1) else {
                     #[cfg(feature = "diagnostics")]
                     crate::pipeline::note_why("no free dynamic slot for the one-view table of a root view".to_owned());
@@ -6517,7 +6507,13 @@ impl State {
         for group in &plan.groups {
             let slot = group.slot;
             let has_half = selected_slot(&fresh, slot);
-            let needs_snapshot = if group.has_cbv {
+            let uav_snapshot = group.has_uav && {
+                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *ON.get_or_init(|| std::env::var_os("VICTORY_SNAPSHOT_UAV_TABLES").is_none_or(|v| v != "0"))
+            };
+            let needs_snapshot = if uav_snapshot {
+                true
+            } else if group.has_cbv {
                 !self.can_bind_cbv_table_in_place(list, group, has_half, compute, spans)
             } else {
                 match self.roots_ref(compute).get(usize::from(slot)) {

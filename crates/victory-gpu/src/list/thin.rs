@@ -67,6 +67,12 @@ pub(super) struct Front {
     dxr_ops: Vec<crate::dxr::DxrOp>,
     closed: bool,
     submitted: bool,
+    /// [`Order`]'s stamp of when the recording began (0: no order).
+    began: u64,
+    /// No piece of the recording was handed over yet.
+    first: bool,
+    /// The words not handed over yet hold the call that closes the list.
+    closing: bool,
 }
 
 impl Drop for Front {
@@ -104,6 +110,9 @@ impl Front {
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
+        self.began = if order_on() { held(&ORDER).stamp() } else { 0 };
+        self.first = true;
+        self.closing = false;
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -206,9 +215,16 @@ impl Front {
         let words = std::mem::replace(&mut self.words, fresh);
         let dxr_ops = std::mem::take(&mut self.dxr_ops);
         CHUNKS.fetch_add(1, Relaxed);
+        let (first, closing) = (std::mem::take(&mut self.first), std::mem::take(&mut self.closing));
+        let marks = if self.began == 0 {
+            (0, 0)
+        } else {
+            (if first { self.began } else { 0 }, if closing { held(&ORDER).closed() } else { 0 })
+        };
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back((words, dxr_ops));
+            inner.marks.push_back(marks);
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
@@ -221,9 +237,90 @@ impl Front {
         if self.closed {
             return;
         }
+        self.closing = true;
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();
+    }
+}
+
+/// Whether lists are translated in the order the title recorded them
+/// (`VICTORY_THIN_ORDER`, on unless `0`). Eliminates 1-frame tree/prop/shadow
+/// blinks caused by out-of-order parallel thin-list translation on AMD RDNA 4.
+fn order_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_ORDER").is_none_or(|v| v != "0"))
+}
+
+struct Order<T> {
+    last: u64,
+    pending: std::collections::BTreeSet<u64>,
+    held: Vec<(u64, T)>,
+}
+
+impl<T> Order<T> {
+    const fn new() -> Self {
+        Order { last: 0, pending: std::collections::BTreeSet::new(), held: Vec::new() }
+    }
+
+    fn stamp(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    fn closed(&mut self) -> u64 {
+        let at = self.stamp();
+        self.pending.insert(at);
+        at
+    }
+
+    fn may_run(&self, began: u64) -> bool {
+        self.pending.first().is_none_or(|&closed| closed >= began)
+    }
+
+    fn hold(&mut self, began: u64, what: T) {
+        self.held.push((began, what));
+    }
+
+    fn finished(&mut self, closed: u64) -> Vec<T> {
+        self.pending.remove(&closed);
+        if self.held.is_empty() {
+            return Vec::new();
+        }
+        let first = self.pending.first().copied().unwrap_or(u64::MAX);
+        let mut free = Vec::new();
+        let mut i = 0;
+        while i < self.held.len() {
+            if self.held[i].0 <= first {
+                free.push(self.held.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        free.sort_by_key(|f| f.0);
+        free.into_iter().map(|f| f.1).collect()
+    }
+}
+
+static ORDER: Mutex<Order<Arc<Recording>>> = Mutex::new(Order::new());
+static ORDER_HELD: AtomicU64 = AtomicU64::new(0);
+
+fn order_finished(closed: u64) {
+    let free = held(&ORDER).finished(closed);
+    if free.is_empty() {
+        return;
+    }
+    let several = free.len() > 1;
+    {
+        let mut ready = held(&READY);
+        for r in free.into_iter().rev() {
+            ready.push_front(r);
+        }
+    }
+    if several {
+        WORK.notify_all();
+    } else {
+        WORK.notify_one();
     }
 }
 
@@ -266,6 +363,7 @@ pub(crate) struct Recording {
 #[derive(Default)]
 struct Inner {
     chunks: VecDeque<(Vec<u64>, Vec<crate::dxr::DxrOp>)>,
+    marks: VecDeque<(u64, u64)>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
@@ -307,10 +405,20 @@ impl Recording {
     }
 
     /// Translates what there is.
-    fn run(&self) {
+    fn run(self: &Arc<Self>) {
         loop {
-            let (chunk, chunk_dxr_ops, back) = {
+            let (chunk, chunk_dxr_ops, back, tell) = {
                 let mut inner = held(&self.inner);
+                if let Some(&(ask, _)) = inner.marks.front()
+                    && ask != 0
+                {
+                    let mut order = held(&ORDER);
+                    if !order.may_run(ask) {
+                        order.hold(ask, self.clone());
+                        ORDER_HELD.fetch_add(1, Relaxed);
+                        return;
+                    }
+                }
                 let Some((chunk, chunk_dxr_ops)) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
                     if inner.waiting_for_back {
@@ -318,6 +426,7 @@ impl Recording {
                     }
                     return;
                 };
+                let (_, tell) = inner.marks.pop_front().unwrap_or_default();
                 if inner.back == 0
                     && inner.chunks.is_empty()
                     && chunk_dxr_ops.is_empty()
@@ -331,6 +440,9 @@ impl Recording {
                     self.done.store(true, Release);
                     self.moved.notify_all();
                     drop(inner);
+                    if tell != 0 {
+                        order_finished(tell);
+                    }
                     crate::pipeline::bound(pipeline);
                     give_back(vec![chunk]);
                     STATS[2].fetch_add(1, Relaxed);
@@ -340,10 +452,13 @@ impl Recording {
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
-                (chunk, chunk_dxr_ops, inner.back as This)
+                (chunk, chunk_dxr_ops, inner.back as This, tell)
             };
             let began = std::time::Instant::now();
             let (calls, closed) = translate(back, &chunk, chunk_dxr_ops, || self.abandoned.load(Acquire));
+            if tell != 0 {
+                order_finished(tell);
+            }
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
@@ -365,6 +480,11 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        for (_, tell) in inner.marks.drain(..) {
+            if tell != 0 {
+                order_finished(tell);
+            }
+        }
         give_back(
             inner
                 .chunks
@@ -438,6 +558,10 @@ fn start() {
         }
     }
     tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    tracing::info!(
+        on = order_on(),
+        "a list is not translated before those the title closed before it began it (VICTORY_THIN_ORDER=0: as their words come)"
+    );
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
