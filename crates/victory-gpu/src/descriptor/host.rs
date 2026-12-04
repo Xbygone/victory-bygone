@@ -554,6 +554,10 @@ struct RawPageRun {
     base: u32,
     slots: u32,
     populated: u32,
+    /// Raw `ID3D12Resource` pointer last written into `base + 1 + n` so replaced
+    /// (e.g. retired `memory.rs` arena → null UAV) slots are rewritten and release
+    /// their old COM reference from `HostHeap::kept`.
+    buffers: Vec<usize>,
 }
 
 /// Word-granular bitmap allocator for dynamic descriptor slots.
@@ -5270,7 +5274,7 @@ impl HostHeap {
                 if let Some(old) = run.as_ref() {
                     tracing::info!(previous = old.slots, slots, "grew raw memory descriptor run");
                 }
-                *run = Some(RawPageRun { base, slots, populated: 0 });
+                *run = Some(RawPageRun { base, slots, populated: 0, buffers: Vec::new() });
             }
         }
         let run = run.as_mut()?;
@@ -5285,9 +5289,21 @@ impl HostHeap {
                 );
             });
         }
-        for (n, shadow) in copies[..count as usize].iter().enumerate().skip(run.populated as usize) {
-            let (_, len) = shadow.span();
-            self.raw_uav_at(run.base + 1 + n as u32, &shadow.buffer, 0, len);
+        for (n, shadow) in copies[..count as usize].iter().enumerate() {
+            let raw = windows::core::Interface::as_raw(&shadow.buffer) as usize;
+            let changed = match run.buffers.get(n) {
+                Some(&prev) => prev != raw,
+                None => true,
+            };
+            if changed {
+                let (_, len) = shadow.span();
+                self.raw_uav_at(run.base + 1 + n as u32, &shadow.buffer, 0, len);
+                if n < run.buffers.len() {
+                    run.buffers[n] = raw;
+                } else {
+                    run.buffers.push(raw);
+                }
+            }
         }
         run.populated = run.populated.max(count);
         Some((run.base, count))

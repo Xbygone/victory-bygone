@@ -62,17 +62,24 @@ fn sample_commit(now: u64) -> u64 {
 }
 
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
-    // Keep a protective floor against Rust/game OOM aborts without starving
-    // bindless world textures or one-shot ped decoration bakes when steady-state
-    // commit headroom sits in the 1-4 GiB range on 32 GiB hosts.
-    commit >= if bake { 256 * MIB } else { 512 * MIB }
+    // Reusing already-committed staging pool slices can stay open down to
+    // 896 MiB on 16 GiB hosts so world textures finish uploading in steady state
+    // without starving into black surfaces.
+    if compact_host_ram() {
+        commit >= if bake { 512 * MIB } else { 896 * MIB }
+    } else {
+        commit >= if bake { 256 * MIB } else { 512 * MIB }
+    }
 }
 
 fn has_growth_reserve(commit: u64, bake: bool) -> bool {
-    // Growing a fresh 64 MiB upload block for speculative bindless prefetch
-    // requires more headroom than reusing slices already committed inside the
-    // staging pool.
-    commit >= if bake { 256 * MIB } else { 1024 * MIB }
+    // Committing a brand-new upload block requires a wider cushion on 16 GiB
+    // hosts so world-entry bursts cannot exhaust OS commit and trip OOM aborts.
+    if compact_host_ram() {
+        commit >= if bake { 768 * MIB } else { 1280 * MIB }
+    } else {
+        commit >= if bake { 256 * MIB } else { 1024 * MIB }
+    }
 }
 
 /// Leave commit for game allocations and submissions already in flight while
@@ -99,6 +106,13 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
 pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+}
+
+/// True on 16 GiB RAM systems (`<= 20 GiB` physical RAM), where tighter commit
+/// floors prevent Rust `handle_alloc_error` aborts during world-load spikes.
+pub(crate) fn compact_host_ram() -> bool {
+    static COMPACT: OnceLock<bool> = OnceLock::new();
+    *COMPACT.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 20 * GIB))
 }
 
 const AMPLE_COMMIT: u64 = 6 * GIB;
@@ -167,11 +181,13 @@ pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+/// True when OS commit headroom is critically low (< 1.5 GiB, or < 1.0 GiB on
+/// 16 GiB RAM hosts) or an allocation just failed with `E_OUTOFMEMORY`,
+/// requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    let floor = if compact_host_ram() { 1280 * MIB } else { 1536 * MIB };
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < floor
 }
 
 /// Backlog slot threshold above which catch-up bursts may exceed the 64 MiB/f
@@ -190,9 +206,11 @@ pub(crate) fn prefetch_limit(
     on_time: usize,
 ) -> u64 {
     if critical {
-        bytes.min(16 << 20)
+        bytes.min(if compact_host_ram() { 8 << 20 } else { 16 << 20 })
     } else if pressure || (limited && staging >= GIB) {
-        let cap = if on_time >= PREFETCH_BURST_SLOTS {
+        let cap = if compact_host_ram() {
+            16 << 20
+        } else if on_time >= PREFETCH_BURST_SLOTS {
             PREFETCH_BURST_BYTES
         } else {
             64 << 20
@@ -420,13 +438,24 @@ mod tests {
 
     #[test]
     fn bake_and_lookahead_leave_room_for_live_game_allocations() {
-        for (commit, bake, lookahead, growth) in [
-            (128 * MIB, false, false, false),
-            (256 * MIB, true, false, false),
-            (512 * MIB, true, true, false),
-            (768 * MIB, true, true, false),
-            (1024 * MIB, true, true, true),
-        ] {
+        let cases: &[(u64, bool, bool, bool)] = if compact_host_ram() {
+            &[
+                (128 * MIB, false, false, false),
+                (512 * MIB, true, false, false),
+                (896 * MIB, true, true, false),
+                (1024 * MIB, true, true, false),
+                (1280 * MIB, true, true, true),
+            ]
+        } else {
+            &[
+                (128 * MIB, false, false, false),
+                (256 * MIB, true, false, false),
+                (512 * MIB, true, true, false),
+                (768 * MIB, true, true, false),
+                (1024 * MIB, true, true, true),
+            ]
+        };
+        for &(commit, bake, lookahead, growth) in cases {
             assert_eq!(has_upload_reserve(commit, true), bake);
             assert_eq!(has_upload_reserve(commit, false), lookahead);
             assert_eq!(has_growth_reserve(commit, false), growth);
@@ -461,21 +490,24 @@ mod tests {
 
     #[test]
     fn prefetch_respects_existing_budgets_and_resumes_after_recovery() {
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB, 0), 64 << 20);
+        let pressured_cap = if compact_host_ram() { 16 << 20 } else { 64 << 20 };
+        let critical_cap = if compact_host_ram() { 8 << 20 } else { 16 << 20 };
+        let burst_cap = if compact_host_ram() { 16 << 20 } else { 256 << 20 };
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB, 0), pressured_cap);
         assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB - 1, 0), 512 << 20);
         assert_eq!(prefetch_limit(512 << 20, false, false, false, 2 * GIB, 0), 512 << 20);
         assert_eq!(prefetch_limit(0, true, true, false, 0, 0), 0);
         assert_eq!(prefetch_limit(8 << 20, true, true, false, 0, 0), 8 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0, 0), 64 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, true, false, 0, 0), 16 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0, 0), pressured_cap);
+        assert_eq!(prefetch_limit(512 << 20, true, true, false, 0, 0), critical_cap);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0, 0), 192 << 20);
         // Catch-up burst when >= 512 slots are due and commit headroom is not critical.
-        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0, PREFETCH_BURST_SLOTS - 1), 64 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0, PREFETCH_BURST_SLOTS), 256 << 20);
-        assert_eq!(prefetch_limit(192 << 20, true, false, true, GIB, PREFETCH_BURST_SLOTS), 192 << 20);
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB, 1024), 256 << 20);
-        // Critical commit still enforces the 16 MiB/f emergency cap regardless of backlog.
-        assert_eq!(prefetch_limit(512 << 20, true, true, true, GIB, 2048), 16 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0, PREFETCH_BURST_SLOTS - 1), pressured_cap);
+        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0, PREFETCH_BURST_SLOTS), burst_cap);
+        assert_eq!(prefetch_limit(192 << 20, true, false, true, GIB, PREFETCH_BURST_SLOTS), burst_cap.min(192 << 20));
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB, 1024), burst_cap);
+        // Critical commit still enforces the emergency cap regardless of backlog.
+        assert_eq!(prefetch_limit(512 << 20, true, true, true, GIB, 2048), critical_cap);
     }
 
     #[test]

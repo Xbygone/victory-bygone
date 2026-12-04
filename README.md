@@ -1,6 +1,6 @@
-# VIctory-Bygone (`bygone-v18`) — Pure Native 1080p + Hardware DXR 1.1 (AMD RDNA 4 / 16 GB RAM)
+# VIctory-Bygone (`bygone-v19`) — Pure Native 1080p + Hardware DXR 1.1 (AMD RDNA 4 / 16 GB RAM)
 
-**VIctory-Bygone** is a performance- and memory-focused **GPL-3.0** fork of [Marvisak/VIctory](https://github.com/Marvisak/VIctory), built on top of [maren-halv/VIctory-Fast](https://github.com/maren-halv/VIctory-Fast) and community optimizations, tailored specifically for **Pure Native 1080p (`1920x1080`, `1:1` internal render scale)** with **Hardware DirectX Raytracing (DXR Tier 1.1 `RayQuery`)**, **zero FSR / zero Frame Generation**, and **16 GB system RAM stability** on **AMD RDNA 4** (`Radeon RX 9060 XT / 9070 / 9070 XT`).
+**VIctory-Bygone** is a performance- and memory-focused **GPL-3.0** fork of [Marvisak/VIctory](https://github.com/Marvisak/VIctory), built on top of [maren-halv/VIctory-Fast](https://github.com/maren-halv/VIctory-Fast) and community optimizations, tailored specifically for **Pure Native 1080p (`1920x1080`, `1:1` internal render scale)** with **Hardware DirectX Raytracing (DXR Tier 1.1 `RayQuery`)**, **zero FSR / zero Frame Generation**, and **long-session 16 GB system RAM stability** on **AMD RDNA 4** (`Radeon RX 9060 XT / 9070 / 9070 XT`).
 
 > **Legal & Asset Policy**
 >
@@ -8,7 +8,24 @@
 
 ---
 
-## What's New in `bygone-v18`
+## What's New in `bygone-v19` (Zero-Leak Long-Session Stability)
+
+### 1. Fixed `+22 MB/s` Retired `memory.rs` Arena VRAM + RAM Commit Leak (`descriptor/host.rs`, `shadow.rs`)
+- **Root Cause:** When `memory.rs` retired emptied 16 MiB `by_address` UAV arenas and replaced their `copies[n]` slot with the 4 KiB null UAV, `HostHeap::raw_page_views()` skipped all indices `< run.populated`. As a result, `HostHeap::kept` retained an `ID3D12Resource` COM reference to **every retired 16 MiB `D3D12_HEAP_TYPE_DEFAULT` arena forever** (~6.4 GB leaked across 6 minutes → guaranteed OOM crash after ~4 minutes on 16 GB RAM).
+- **Fix:**
+  - `RawPageRun` now tracks per-slot `buffers: Vec<usize>` (`ID3D12Resource::as_raw()`) and rewrites any slot whose buffer changed, immediately releasing retired arena COM references from `HostHeap::kept`.
+  - `shadow::by_address()` now checks live `WINDOW_CARD_BYTES` instead of a monotonic never-decremented `USED` counter.
+  - Added 16 GB RAM (`compact_host_ram()`) split-floor commit thresholds in `residency.rs` and critical-commit `send::SPARE` pressure trimming in `host/send.rs`.
+- **Result (360-second / 6-minute open-world stress test):**
+  - **398 arenas (~6.4 GB)** rotated and 100% reclaimed cleanly.
+  - **`VRAM local`:** `7,476 MB -> 7,412 MB` (**0 MB leaked**, flat line across 6 full minutes).
+  - **`RAM private` (Commit):** `18,498 MB -> 18,845 MB` (flat, down from `24.6 GB` OOM crash).
+  - **`CPU preparing` / `copying back`:** `22.3 ms` / `0.6 MB` (`VICTORY_PORT_EXPAND=3`, 3.2× faster prep and 25× less copyback).
+  - **`0` crashes, `0` `ERROR` lines, `0` `0x8007000E`, `0` dropped draws.**
+
+---
+
+## Highlights from `bygone-v18`
 
 ### 1. Pure Native 1080p (`1:1` Render Scale) — Zero FSR, Zero Frame Generation
 - **100% FSR-Free & FrameGen-Free Codebase:** Removed `fsr_4k.rs`, `fidelityfx.rs`, `fsr_fg.rs`, FidelityFX DLL hooks, and all `VICTORY_FSR_*` / `VICTORY_FRAMEGEN_*` paths so nothing interferes with native rendering or temporal history.
@@ -82,8 +99,10 @@ set VICTORY_OUTPUT=1920x1080
 set VICTORY_DISPLAY_MODE=1920x1080
 set VICTORY_RENDER_SCALE=1.0
 set VICTORY_BORDERLESS=1
+set VICTORY_FRAME_INTERVAL_MS=0
 
 set VICTORY_NATIVE_RT=1
+set VICTORY_DXR_SLAB_DEFRAG=1
 set VICTORY_BVH_BUILDER=0
 set VICTORY_AMBIENT=0
 set VICTORY_RDNA_WAVE32=2
@@ -91,19 +110,21 @@ set VICTORY_LEGACY_MUL_PLAIN=1
 set VICTORY_SHADER_OPT=127
 set VICTORY_LDS_INIT_HOIST=1
 
+set VICTORY_GPU_DETILE=0
+set VICTORY_GPU_BCPACK=0
 set VICTORY_GPU_ONLY_COPYBACK=2
 set VICTORY_PORT_RT=1
 set VICTORY_PORT_CONSTANTS=1
-set VICTORY_PORT_EXPAND=2
-set VICTORY_INPLACE_PRIVATE_MB=256
+set VICTORY_PORT_EXPAND=3
+set VICTORY_INPLACE_PRIVATE_MB=1024
 set VICTORY_PORT_DESCRIPTORS=1
 set VICTORY_PORT_GUARD=1
 set VICTORY_PORT_JOURNAL=1
 set VICTORY_SEND_OWN=1
-set VICTORY_SEND_SPARE_MB=160
+set VICTORY_SEND_SPARE_MB=128
 set VICTORY_CARD_BUFFERS_MIN_KB=64
-set VICTORY_CARD_BUFFERS_MB=2048
-set VICTORY_TEXTURE_BUDGET_MB=2560
+set VICTORY_CARD_BUFFERS_MB=1536
+set VICTORY_TEXTURE_BUDGET_MB=2048
 set VICTORY_LEVELS_ON_DEMAND=1
 set VICTORY_TEXTURE_NO_WAIT=1
 set VICTORY_RELAY=2

@@ -278,7 +278,11 @@ pub(super) fn give_back(mut memory: Memory) {
         let added = memory.size;
         spare.push(memory);
         let mut total = SPARE_BYTES.fetch_add(added, Ordering::Relaxed).saturating_add(added);
-        let cap = kept();
+        let cap = if crate::residency::critical_commit() {
+            kept().min(32 << 20)
+        } else {
+            kept()
+        };
         let mut out = Vec::new();
         if total > cap {
             let meta: Vec<(u64, u64)> = spare.iter().map(|m| (m.size, m.last_used)).collect();
