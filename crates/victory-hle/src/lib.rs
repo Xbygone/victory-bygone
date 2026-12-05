@@ -16,6 +16,8 @@ mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frame::current as frames_begun;
+#[cfg(windows)]
+pub use victory_gpu::value_wait;
 
 pub mod modules;
 mod registry;

@@ -136,12 +136,16 @@ pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
+mod value_wait;
+#[cfg(windows)]
 mod watch;
 #[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use value_wait::value_wait;
 #[cfg(windows)]
 pub use present::{HdrCapabilities, HostDisplayMode, ScreenshotFrame, last_frame, take_screenshot};
 

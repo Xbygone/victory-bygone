@@ -175,6 +175,16 @@ fn main() -> Result<()> {
     if std::env::args_os().nth(1).is_some_and(|a| a == "--compile-worker") {
         return victory_hle::known_pipelines::run_compile_worker().map_err(Into::into);
     }
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+        }
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4: ensures Windows 10/11
+        // display scaling (125%/150%) never shrinks or crops 1080p game windows/UI.
+        unsafe { SetProcessDpiAwarenessContext(-4) };
+    }
     victory_core::logging::init("info");
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]

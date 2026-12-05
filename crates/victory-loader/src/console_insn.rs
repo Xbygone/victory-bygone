@@ -10,7 +10,10 @@ mod decode;
 
 use decode::ConsoleOnly;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 
 const CONTINUE_EXECUTION: i32 = -1;
@@ -55,6 +58,92 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 fn patches_waits() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_WAITS").is_none_or(|v| v != "0"))
+}
+
+/// What the title's threads call in place of a `mwaitx` that a look at the value follows; 0:
+/// nothing is ([`wait_with`]).
+static WAIT: AtomicUsize = AtomicUsize::new(0);
+
+/// From here on a `mwaitx` in the title's code that a look at the value follows (`mov rdx,
+/// [rdi]`, as in both places the title waits that way) becomes a call of `wait` with the
+/// value's address: it may return at any time, and the title looks again.
+pub fn wait_with(wait: extern "system" fn(usize)) {
+    WAIT.store(wait as usize, Release);
+}
+
+/// The look: `mov rdx, [rdi]`.
+const LOOK: [u8; 3] = [0x48, 0x8b, 0x17];
+
+/// `mwaitx` and [`LOOK`] as a function: `wait(rdi)`, with every register but `rdx` as it was.
+fn wait_stub(wait: usize) -> Vec<u8> {
+    let mut code = vec![
+        0x9c, // pushfq
+        0x50, 0x51, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, // push rax, rcx, r8, r9, r10, r11
+        0x55, // push rbp
+        0x48, 0x89, 0xe5, // mov rbp, rsp
+        0x48, 0x81, 0xec, 0x80, 0, 0, 0, // sub rsp, 0x80
+        0x48, 0x83, 0xe4, 0xf0, // and rsp, -16
+    ];
+    for xmm in 0..6 {
+        code.extend([0x0f, 0x29, 0x44 | (xmm << 3), 0x24, 0x20 + 16 * xmm]); // movaps [rsp + ...], xmm
+    }
+    code.extend([0x48, 0x89, 0xf9]); // mov rcx, rdi
+    code.extend([0x48, 0xb8]); // mov rax, wait
+    code.extend(wait.to_le_bytes());
+    code.extend([0xff, 0xd0]); // call rax
+    for xmm in 0..6 {
+        code.extend([0x0f, 0x28, 0x44 | (xmm << 3), 0x24, 0x20 + 16 * xmm]); // movaps xmm, [rsp + ...]
+    }
+    code.extend([0x48, 0x89, 0xec, 0x5d]); // mov rsp, rbp; pop rbp
+    code.extend([0x41, 0x5b, 0x41, 0x5a, 0x41, 0x59, 0x41, 0x58, 0x59, 0x58]); // pop r11 ... rax
+    code.push(0x9d); // popfq
+    code.extend(LOOK);
+    code.push(0xc3); // ret
+    code
+}
+
+/// Replaces the `mwaitx` at `at` and the [`LOOK`] behind it by a call of [`wait_stub`]'s:
+/// whether it did. The caller sees to it that no thread is between the two.
+///
+/// # Safety
+/// `at` is in the title's code, which stays mapped.
+unsafe fn patch_wait(at: usize, wait: usize) -> bool {
+    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    if stubs.is_none() {
+        *stubs = near(at).map(|place| (place, 0));
+    }
+    let Some((place, used)) = stubs.as_mut() else {
+        return false;
+    };
+    let (stub, body) = (*place + *used, wait_stub(wait));
+    let Some([_, a, b, c, d]) = jump(at, stub) else {
+        return false;
+    };
+    if *used + body.len() > STUBS_LEN || (at & 15) + 6 > 16 {
+        return false;
+    }
+    let [x, y, z] = LOOK;
+    // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
+    unsafe {
+        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
+        let done = patch(at, [0x0f, 0x01, 0xfb, x, y, z], [0xe8, a, b, c, d, 0x90]);
+        if done {
+            *used += body.len().next_multiple_of(16);
+        }
+        done
+    }
+}
+
+/// The places whose instruction was replaced, or is about to be.
+static REPLACED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// The instruction at `at` is about to be replaced. Another thread may have faulted on it and
+/// find what stands there then.
+fn replacing(at: usize) {
+    let mut places = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
+    if !places.contains(&at) {
+        places.push(at);
+    }
 }
 
 /// What replaces the 3 bytes of a wait instruction.
@@ -188,6 +277,7 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
     if at < 0x10000 || (at & 15) + N > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
         return false;
     }
+    replacing(at);
     let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
     let word_addr = at & !15;
     if !is_readable(word_addr, 16) {
@@ -425,7 +515,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode::decode(code) else {
+        let replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner()).contains(&rip);
+        return if replaced { CONTINUE_EXECUTION } else { 0 };
+    };
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
         && !seen.contains(&std::mem::discriminant(&what))
@@ -447,6 +540,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
             use windows_sys::Win32::System::Threading::GetCurrentProcess;
             let mut old = 0u32;
+            replacing(rip);
             let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
             if is_readable(rip, len) {
                 // SAFETY: the instruction's own committed bytes, made writable for the patch and restored.
@@ -458,6 +552,20 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                     }
                 }
             }
+        }
+        ConsoleOnly::Mwaitx
+            if len == 3 && patches_waits() && WAIT.load(Acquire) != 0 && code.get(3..6) == Some(&LOOK) =>
+        {
+            // SAFETY: the title's code, where the instruction just faulted.
+            if unsafe { patch_wait(rip, WAIT.load(Acquire)) } {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+                return CONTINUE_EXECUTION;
+            }
+            std::hint::spin_loop();
+            // SAFETY: the title's own look, at what it looked at just before.
+            ctx.Rdx = unsafe { (ctx.Rdi as *const u64).read_volatile() };
+            ctx.Rip += LOOK.len() as u64;
         }
         ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => {
             // Without a prefix, so 3 bytes: replaced, the next pass does not fault.
@@ -727,6 +835,81 @@ mod tests {
             }
             VirtualFree(reserved as *mut _, 0, MEM_RELEASE);
             VirtualFree(noaccess as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn a_wait_with_a_look_behind_it_becomes_a_call() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        static WAITED: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn wait(address: usize) {
+            WAITED.store(address, Relaxed);
+            // SAFETY: the test's own value; and registers a call may change.
+            unsafe {
+                (address as *mut u64).write_volatile(77);
+                std::arch::asm!(
+                    "mov rax, 1", "mov rcx, 2", "mov r8, 3", "mov r9, 4", "mov r10, 5", "mov r11, 6", "pxor xmm0, xmm0", "pxor xmm5, xmm5", "cmp rax, rax",
+                    out("rax") _, out("rcx") _, out("r8") _, out("r9") _, out("r10") _, out("r11") _, out("xmm0") _, out("xmm5") _,
+                );
+            }
+        }
+        // SAFETY: memory of our own, written and run inside it.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(page, 0);
+            let mut code = vec![0x0f, 0x01, 0xfb];
+            code.extend(LOOK);
+            code.push(0xc3);
+            let places = [page + 16, page + 32 + 2, page + 64 + 12];
+            for at in places {
+                std::ptr::copy_nonoverlapping(code.as_ptr(), at as *mut u8, code.len());
+            }
+            WAIT.store(wait as *const () as usize, Release);
+            let value = Box::new(5u64);
+            let address = &raw const *value as usize;
+            let mut context: CONTEXT = std::mem::zeroed();
+            for at in places {
+                context.Rip = at as u64;
+                context.Rdi = address as u64;
+                context.Rdx = 0;
+                assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+                if patches_waits() && at != places[2] {
+                    assert_eq!((context.Rip, context.Rdx), (at as u64, 0));
+                    let [first, .., last] = *(at as *const [u8; 6]);
+                    assert_eq!((first, last), (0xe8, 0x90));
+                    assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+                    assert_eq!(context.Rip, at as u64);
+                } else {
+                    assert_eq!((context.Rip, context.Rdx), (at as u64 + 6, 5));
+                }
+            }
+            if patches_waits() {
+                let (mut rax, mut rcx, mut rdx, mut r8, mut r9) = (11u64, 12u64, 13u64, 14u64, 15u64);
+                let (mut r10, mut r11, mut x0, mut x5) = (16u64, 17u64, 18.0f64, 19.0f64);
+                let flags: u64;
+                std::arch::asm!(
+                    "cmp rax, 12",
+                    "call {at}",
+                    "pushfq",
+                    "pop {flags}",
+                    at = in(reg) places[1],
+                    flags = out(reg) flags,
+                    inout("rax") rax, inout("rcx") rcx, inout("rdx") rdx, inout("r8") r8, inout("r9") r9, inout("r10") r10, inout("r11") r11,
+                    inout("xmm0") x0, inout("xmm5") x5,
+                    in("rdi") address,
+                );
+                assert_eq!((rax, rcx, rdx, r8, r9, r10, r11), (11, 12, 77, 14, 15, 16, 17));
+                assert_eq!((x0, x5), (18.0, 19.0));
+                assert_eq!(flags & 0x41, 1, "carry and not zero, as the compare left them");
+                assert_eq!(WAITED.load(Relaxed), address);
+            }
+            context.Rip = page as u64 + 200;
+            *((page + 200) as *mut [u8; 3]) = [0x0f, 0xff, 0xff];
+            assert_eq!(emulate(&mut context), 0);
+            WAIT.store(0, Release);
+            VirtualFree(page as *mut _, 0, MEM_RELEASE);
         }
     }
 }
