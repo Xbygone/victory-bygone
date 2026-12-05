@@ -99,43 +99,92 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
 ];
 
 /// Opt-in PC-style keyboard bindings for the stand-in gamepad
-/// (`VICTORY_KBM=1`). Left stick stays W/A/S/D; right
-/// stick is driven by mouse look (click-to-lock or toggled with F2 / `` ` ``)
-/// plus I/J/K/L fallback; triggers come from LMB (RT) and RMB (LT).
-const PC_BUTTONS: [(u8, u32); 32] = [
+/// (`VICTORY_KBM=1`). Matches the title's default On-Foot controller scheme:
+/// `A` = Jump/Confirm (Space, Enter), `B` = Crouch/Cancel (Ctrl, Backspace),
+/// `X` = Melee/Reload (R), `Y` = Enter/Exit/Interact (F, E),
+/// `L3` = Sprint (Shift), `R3` = Look behind (C, Mouse3),
+/// `LB` = Weapon wheel/Prev tab (Tab, PageUp, [),
+/// `RB` = Cover/Next tab (Q, PageDown, ]),
+/// `View` = Map (M), `Menu` = Pause (Esc, P).
+/// Left stick stays W/A/S/D (physical scan codes); right stick is driven by
+/// mouse look (click-to-lock or toggled with F2 / `` ` ``) plus I/J/K/L fallback;
+/// triggers come from LMB (RT) and RMB (LT). Press `V` to toggle vehicle driving mode.
+const PC_BUTTONS: [(u8, u32); 30] = [
     (0x1B, MENU),           // Esc (also unlocks mouse look)
-    (b'P', MENU),           // Pause / Map
-    (b'V', VIEW),           // Change camera perspective
-    (0x10, A),              // Generic Shift: Sprint
-    (0xA0, A),              // Left Shift: Sprint
-    (0xA1, A),              // Right Shift: Sprint
+    (b'P', MENU),           // Pause
+    (b'M', VIEW),           // Map / View
+    (0x20, A),              // Space: Jump / Climb / Vault
     (0x0D, A),              // Enter: Confirm (menus)
-    (0x20, X),              // Space: Jump / Climb / Vault
-    (b'X', X),              // X fallback
-    (b'R', B),              // Reload / Melee
+    (0x11, B),              // Generic Ctrl: Crouch / Cancel
+    (0xA2, B),              // Left Ctrl: Crouch / Cancel
+    (0xA3, B),              // Right Ctrl: Crouch / Cancel
     (0x08, B),              // Backspace: Back / Cancel (menus)
-    (b'F', Y),              // Enter / Exit vehicle
+    (b'R', X),              // R: Melee / Reload
+    (b'X', X),              // X fallback
+    (b'F', Y),              // F: Enter / Exit vehicle
+    (b'E', Y),              // E: Interact / Context Y
+    (0x10, LEFT_STICK),     // Generic Shift: Sprint (L3)
+    (0xA0, LEFT_STICK),     // Left Shift: Sprint (L3)
+    (0xA1, LEFT_STICK),     // Right Shift: Sprint (L3)
+    (b'C', RIGHT_STICK),    // C: Look behind / Special (R3)
+    (b'H', RIGHT_STICK),    // H fallback (R3)
     (0x09, LEFT_SHOULDER),  // Tab: Weapon wheel / Prev menu tab (LB)
     (0x21, LEFT_SHOULDER),  // PageUp: Prev menu tab (LB)
     (0xDB, LEFT_SHOULDER),  // '[': Prev menu tab (LB)
-    (b'Q', RIGHT_SHOULDER), // Q: Take cover / Handbrake / Next menu tab (RB)
+    (b'Q', RIGHT_SHOULDER), // Q: Take cover / Next menu tab (RB)
     (0x22, RIGHT_SHOULDER), // PageDown: Next menu tab (RB)
     (0xDD, RIGHT_SHOULDER), // ']': Next menu tab (RB)
-    (0x11, LEFT_STICK),     // Generic Ctrl: Crouch / Stealth / Horn (L3)
-    (0xA2, LEFT_STICK),     // Left Ctrl: Crouch / Stealth / Horn (L3)
-    (0xA3, LEFT_STICK),     // Right Ctrl: Crouch / Stealth / Horn (L3)
-    (b'C', RIGHT_STICK),    // C: Look behind / Special (R3)
-    (0x14, RIGHT_STICK),    // Caps Lock: Special (R3)
-    (b'H', RIGHT_STICK),    // H fallback (R3)
-    (b'E', RIGHT),          // E: Interact / Talk (D-pad Right)
-    (0x27, RIGHT),          // Right arrow (D-pad Right)
     (0x26, UP),             // Up arrow: Phone (D-pad Up)
-    (b'M', UP),             // M: Phone / Menu (D-pad Up)
     (0x28, DOWN),           // Down arrow: Character wheel / Minimap (D-pad Down)
     (b'Z', DOWN),           // Z: Expand minimap / Character wheel (D-pad Down)
-    (b'G', LEFT),           // G: Throw / Context left (D-pad Left)
     (0x25, LEFT),           // Left arrow (D-pad Left)
+    (b'G', LEFT),           // G: Throw / Context left (D-pad Left)
+    (0x27, RIGHT),          // Right arrow (D-pad Right)
 ];
+
+/// Physical set-1 scan codes of the stand-in pad's letter keys on a US QWERTY
+/// layout so non-US layouts (Turkish Q, AZERTY, QWERTZ) keep the same keys
+/// under the user's fingers.
+const LETTER_POSITIONS: [(u32, u8); 21] = [
+    (0x10, b'Q'),
+    (0x11, b'W'),
+    (0x12, b'E'),
+    (0x13, b'R'),
+    (0x15, b'Y'),
+    (0x17, b'I'),
+    (0x19, b'P'),
+    (0x1E, b'A'),
+    (0x1F, b'S'),
+    (0x20, b'D'),
+    (0x21, b'F'),
+    (0x22, b'G'),
+    (0x23, b'H'),
+    (0x24, b'J'),
+    (0x25, b'K'),
+    (0x26, b'L'),
+    (0x2C, b'Z'),
+    (0x2D, b'X'),
+    (0x2E, b'C'),
+    (0x2F, b'V'),
+    (0x32, b'M'),
+];
+
+/// Maps a [`KeyState`] to the stand-in pad's US-equivalent key using physical
+/// scan codes for letter keys when `scan_code != 0`.
+fn pad_key(key: &KeyState) -> u8 {
+    if key.scan_code != 0 {
+        if let Some(&(_, letter)) = LETTER_POSITIONS
+            .iter()
+            .find(|(scan, _)| *scan == key.scan_code)
+        {
+            return letter;
+        }
+        if key.virtual_key.is_ascii_uppercase() {
+            return 0;
+        }
+    }
+    key.virtual_key
+}
 
 /// PC-style keyboard + mouse stand-in pad (`VICTORY_KBM=1`).
 /// Off by default (and in unit tests) so the existing keyboard table stays unchanged.
@@ -222,13 +271,15 @@ impl MouseLook {
         let sy = if invert_y { -1.0 } else { 1.0 };
         self.vx = (self.vx * decay + dx as f32 * scale).clamp(-1.0, 1.0);
         self.vy = (self.vy * decay - dy as f32 * scale * sy).clamp(-1.0, 1.0);
-        if self.vx.abs() < Self::DEADZONE {
+        let len = self.vx.hypot(self.vy);
+        if len < Self::DEADZONE {
             self.vx = 0.0;
-        }
-        if self.vy.abs() < Self::DEADZONE {
             self.vy = 0.0;
+            return (0.0, 0.0);
         }
-        (self.vx, self.vy)
+        // Push non-zero motion past the controller's ~0.24 radial deadzone while preserving direction.
+        let gain = (0.24 + 0.76 * len.min(1.0)) / len;
+        ((self.vx * gain).clamp(-1.0, 1.0), (self.vy * gain).clamp(-1.0, 1.0))
     }
 }
 
@@ -272,6 +323,8 @@ struct KbmController {
     vehicle_key_down: bool,
     #[cfg(windows)]
     just_locked: bool,
+    #[cfg(windows)]
+    suppress_lmb_until_up: bool,
     #[cfg(windows)]
     toggle_was_down: bool,
     #[cfg(windows)]
@@ -420,6 +473,7 @@ impl KbmController {
         {
             self.mouse_locked = true;
             self.just_locked = true;
+            self.suppress_lmb_until_up = true;
             self.mouse_look.reset();
             tracing::info!("mouse look auto-locked on click");
         }
@@ -430,9 +484,10 @@ impl KbmController {
             Some((c_left, c_top, c_right, c_bottom)),
         );
 
-        let vehicle_key = self.mouse_locked && key_down(i32::from(b'F'));
+        let vehicle_key = self.mouse_locked && key_down(i32::from(b'V'));
         if vehicle_key && !self.vehicle_key_down {
             self.vehicle = !self.vehicle;
+            tracing::info!(vehicle = self.vehicle, "KBM vehicle driving mode toggled");
         }
         self.vehicle_key_down = vehicle_key;
 
@@ -481,8 +536,11 @@ impl KbmController {
             right_y,
             ..Default::default()
         };
+        if self.suppress_lmb_until_up && !key_down(0x01) {
+            self.suppress_lmb_until_up = false;
+        }
         if self.mouse_locked || in_client {
-            if key_down(0x01) {
+            if key_down(0x01) && !self.suppress_lmb_until_up {
                 if self.mouse_locked {
                     if self.vehicle {
                         pad.buttons |= LEFT_SHOULDER;
@@ -495,14 +553,13 @@ impl KbmController {
             }
             if key_down(0x02) {
                 if self.mouse_locked {
-                    if self.vehicle {
-                        pad.buttons |= LEFT_SHOULDER;
-                    } else {
-                        pad.left_trigger = 1.0;
-                    }
+                    pad.left_trigger = 1.0;
                 } else {
                     pad.buttons |= B;
                 }
+            }
+            if self.mouse_locked && key_down(0x04) {
+                pad.buttons |= RIGHT_STICK;
             }
         }
         pad
@@ -737,19 +794,22 @@ fn fallback_with(on: impl Fn(u8) -> f32) -> PadState {
 fn keyboard_pad(keys: &[KeyState], driving: bool) -> PadState {
     let mut pad = fallback(keys);
     if pc_kbm() && driving {
-        let held = |vk| keys.iter().any(|k| k.virtual_key == vk);
+        let held = |vk| keys.iter().any(|k| pad_key(k) == vk);
         // PC vehicle controls: W = Gas (RT), S = Brake/Reverse (LT),
-        // Space = Handbrake (RB), E = Horn (L3).
+        // Space = Handbrake (RB), Shift = Horn (L3), Ctrl = Headlights (D-pad Right).
         pad.right_trigger = f32::from(held(b'W'));
         pad.left_trigger = f32::from(held(b'S'));
         pad.left_y = 0.0;
         if held(0x20) {
-            pad.buttons &= !X;
+            pad.buttons &= !A;
             pad.buttons |= RIGHT_SHOULDER;
         }
-        if held(b'E') {
-            pad.buttons &= !RIGHT;
+        if held(0x10) || held(0xA0) || held(0xA1) {
             pad.buttons |= LEFT_STICK;
+        }
+        if held(0x11) || held(0xA2) || held(0xA3) {
+            pad.buttons &= !B;
+            pad.buttons |= RIGHT;
         }
     }
     pad
@@ -757,7 +817,7 @@ fn keyboard_pad(keys: &[KeyState], driving: bool) -> PadState {
 
 fn fallback(keys: &[KeyState]) -> PadState {
     fallback_with(|vk| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
+        if keys.iter().any(|k| pad_key(k) == vk) {
             1.0
         } else {
             0.0
@@ -3491,8 +3551,12 @@ mod tests {
     }
 
     fn key(virtual_key: u8) -> KeyState {
+        let scan_code = LETTER_POSITIONS
+            .iter()
+            .find(|(_, letter)| *letter == virtual_key)
+            .map_or(u32::from(virtual_key) + 0x100, |(scan, _)| *scan);
         KeyState {
-            scan_code: u32::from(virtual_key) + 0x100,
+            scan_code,
             virtual_key,
             ..Default::default()
         }
@@ -4313,5 +4377,29 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn pad_key_maps_physical_scan_codes_across_layouts() {
+        let at = |scan_code, virtual_key| KeyState {
+            scan_code,
+            virtual_key,
+            ..Default::default()
+        };
+        // AZERTY: physical W/A positions carry Z/Q virtual keys.
+        let pad = fallback(&[at(0x11, b'Z'), at(0x1E, b'Q')]);
+        assert_eq!((pad.left_x, pad.left_y), (-1.0, 1.0));
+        // Non-letter keys (Enter, Space) keep their virtual key.
+        assert_eq!(fallback(&[at(0x1C, 0x0D)]).buttons, A);
+        // Synthetic keys without a scan code fall back to virtual_key.
+        assert_eq!(fallback(&[at(0, b'W')]).left_y, 1.0);
+    }
+
+    #[test]
+    fn mouse_look_clears_controller_deadzone() {
+        let mut look = MouseLook::default();
+        let (rx, ry) = look.step(1, 0, Duration::from_millis(8), 1.0, false);
+        assert!(rx >= 0.24, "small mouse delta {rx} must clear 0.24 deadzone");
+        assert_eq!(ry, 0.0);
     }
 }
