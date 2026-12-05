@@ -1,4 +1,4 @@
-# VIctory-Bygone (`bygone-v21.2`) — FSR 4.1.2 + HDR10 + Hardware DXR 1.1 + Async Audio (AMD RDNA 4 / 16 GB RAM)
+# VIctory-Bygone (`bygone-v21.3`) — FSR 4.1.2 + HDR10 + Hardware DXR 1.1 + AVX-512 Recomp + Async Audio (AMD RDNA 4 / 16 GB RAM)
 
 [![CI](https://github.com/Xbygone/victory-bygone/actions/workflows/ci.yml/badge.svg)](https://github.com/Xbygone/victory-bygone/actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
@@ -29,7 +29,20 @@
 
 ---
 
-## What's New in `bygone-v21.2`
+## What's New in `bygone-v21.3`
+
+### 1. Surgical Rust Recompilation (`victory-recomp`, `VICTORY_RECOMP=2`)
+- Ported surgical Rust recompilation hooks (`31` functions across `tables`, `ring`, `sync`, `render` AVX2 slot clear, `lookup`, `alloc`, `lod`, and `spatial` AVX-512 culling) with runtime dispatch in `victory-loader` and `apps/victory/src/run.rs`.
+- `VICTORY_RECOMP_READBACK=0` preserves native Mode-2 shadow copyback (`shadow.rs`), and `VICTORY_RECOMP_TABLES=0` avoids `port_journal` contention on 6-core CPUs.
+
+### 2. Fast BMI2 BC7 Decoder, `TextureQueue` Due-Time Index & Lane Core Opts (`bcpack/bc7_fast.rs`, `descriptor/host.rs`, `cores.rs`)
+- **`VICTORY_BCPACK_FAST_BC7=1`:** BMI2 `pext` fast path for BC7 texture decoding in `victory-formats`.
+- **`VICTORY_TEXTURE_DUE_CURSOR=1`:** `BTreeMap` `due_at` cursor in `TextureQueue` replacing linear due-time scans.
+- **`VICTORY_LANE_CORE`:** Optional core pinning helper (`cpu_sets_with_core` / `one_core`) in `victory-gpu/src/cores.rs` (`0` recommended on 6-core Ryzen 5 7500X3D).
+
+---
+
+## Previous Highlights (`bygone-v21.2`)
 
 ### 1. Live `Alt+Enter` / `F11` Window Toggle, DWM Swapchain Rebind & Native HDR10 (`lifecycle.rs`, `present.rs`, `host.rs`)
 - **UI-Thread Borderless ↔ Windowed Toggle:** Intercepts `Alt+Enter` and `F11` on the window's owning UI thread (preventing DXGI exclusive-fullscreen deadlocks) and cleanly toggles between `WS_POPUP` borderless fullscreen and centered `1280x720` `WS_OVERLAPPEDWINDOW`.
@@ -88,7 +101,7 @@
 |---|---|---|
 | **Output / Upscaler** | `1280x720` console upscale | **`1920x1080` via FSR 4.1.2 (`1280x720 -> 1920x1080`, 0 FrameGen)** |
 | **Ray Tracing Backend** | Software Compute BVH | **Hardware DXR Tier 1.1 (`VICTORY_NATIVE_RT=1`)** |
-| **Playable Indoor 3D Scene** | `10.7–11.8 FPS` (`85–93 ms/f`) | **`23.0+ FPS` (`~43.5 ms/f`, `85%` GPU busy)** |
+| **Playable Indoor 3D Scene** | `10.7–11.8 FPS` (`85–93 ms/f`) | **`22.8 FPS` avg (`43.8 ms/f`, `22.7–23.4 FPS`, `80–88%` GPU busy at `2560x1440`)** |
 | **Audio Pipeline** | Synchronous on mixer thread (crackling) | **Async 4T Opus + 2T FFT Reverb (`0` mixer stalls)** |
 | **VRAM / Working Set RAM** | `6.3 GB` VRAM / `+22 MB/s` leak | **`8.35+ GB / 15.4 GB` VRAM (`bar 1,894 MB`), `11.2 GB` working set, `0 MB` leaked** |
 | **Texture Eviction Churn** | `3,375 MB` evicted | **`145 MB` (`VICTORY_TEXTURE_BUDGET_MB=6144`)** |
@@ -136,10 +149,17 @@ set VICTORY_CARD_BUFFERS_MIN_KB=16
 set VICTORY_CARD_BUFFERS_MB=4096
 set VICTORY_RELAY=2
 set VICTORY_WIDE_BACK=1
-set VICTORY_WIDE_MERGE=1
-set VICTORY_WIDE_SPIN=50
+set VICTORY_WIDE_MERGE=0
 set VICTORY_THIN=1
 set VICTORY_THIN_ORDER=0
+set VICTORY_TITLE_AFFINITY=ignore
+set VICTORY_HEAP_RECHECK=0
+set VICTORY_TEXTURE_DUE_CURSOR=1
+set VICTORY_BCPACK_FAST_BC7=1
+set VICTORY_RECOMP=2
+set VICTORY_RECOMP_TABLES=0
+set VICTORY_RECOMP_READBACK=0
+set VICTORY_PIPELINE_WAIT_MS=50
 set VICTORY_KBM=1
 set VICTORY_MOUSE_AUTOLOCK=1
 set VICTORY_INPUT_LATCH=1

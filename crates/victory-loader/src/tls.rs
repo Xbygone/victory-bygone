@@ -20,6 +20,54 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const TLS64_ADDRESS_OF_INDEX: usize = 16;
+const TLS_LOAD_LEN: usize = 9;
+static IMAGE_TLS_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// OS-assigned TLS index of the loaded title image.
+pub fn image_tls_index() -> u32 {
+    IMAGE_TLS_INDEX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `c` starts with `mov r64, gs:[0x58]` (non-`rsp`).
+pub fn is_tls_load(c: &[u8]) -> bool {
+    if c.len() < TLS_LOAD_LEN {
+        return false;
+    }
+    let rex = c[1];
+    let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
+    c[0] == 0x65
+        && (rex == 0x48 || rex == 0x4C)
+        && c[2] == 0x8B
+        && c[3] & 0xC7 == 0x04
+        && c[4..TLS_LOAD_LEN] == [0x25, 0x58, 0, 0, 0]
+        && reg != 4
+}
+
+/// Whether `c` starts with a redirected TLS thunk call (`call rel32; nop4`).
+pub fn is_redirected_load(c: &[u8]) -> bool {
+    c.len() >= TLS_LOAD_LEN && c[0] == 0xE8 && c[5..TLS_LOAD_LEN] == [0x0F, 0x1F, 0x40, 0x00]
+}
+
+/// Whether `live` matches `expected`, treating redirected TLS loads as equal.
+pub fn same_code(live: &[u8], expected: &[u8]) -> bool {
+    if live.len() != expected.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < expected.len() {
+        if is_tls_load(&expected[i..])
+            && (live[i..i + TLS_LOAD_LEN] == expected[i..i + TLS_LOAD_LEN]
+                || is_redirected_load(&live[i..]))
+        {
+            i += TLS_LOAD_LEN;
+        } else if live[i] == expected[i] {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
 
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. When `vtls_rva` is `Some`, all `mov r64, gs:[0x58]` sites were
@@ -38,6 +86,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo, vtls_rva: Option<u3
     } as *mut u32;
     // SAFETY: as above.
     let index = unsafe { index_at.read() };
+    IMAGE_TLS_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
     if let Some(vtls_rva) = vtls_rva {
         let vtls = (base + vtls_rva as usize) as *mut u8;
         let mut old = 0;

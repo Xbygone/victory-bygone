@@ -22,7 +22,7 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
-mod console_insn;
+pub mod console_insn;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
@@ -40,9 +40,41 @@ mod threads;
 #[cfg(windows)]
 mod thunks;
 #[cfg(windows)]
-mod tls;
+pub mod tls;
 #[cfg(windows)]
 pub mod write_sites;
+
+/// Minimal constant-ring helper bridge used by `victory-recomp`.
+#[cfg(windows)]
+pub mod constant_ring {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    /// Writes `bytes` at executable code address `at`, restoring page protection.
+    ///
+    /// # Safety
+    /// `at` must point inside mapped code with at least `bytes.len()` bytes, and
+    /// no title thread may execute those bytes concurrently.
+    pub unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<(), &'static str> {
+        let mut old = 0u32;
+        // SAFETY: caller guarantees `at..at+bytes.len()` is mapped executable memory.
+        unsafe {
+            if VirtualProtect(at as *const _, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return Err("VirtualProtect(rw) failed");
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
+            VirtualProtect(at as *const _, bytes.len(), old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), at as *const _, bytes.len());
+        }
+        Ok(())
+    }
+
+    /// Default minimum constant-buffer entry alignment (`1` = title default).
+    pub fn asked_entry_min_align() -> u32 {
+        1
+    }
+}
 #[cfg(windows)]
 mod windows;
 

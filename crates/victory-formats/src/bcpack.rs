@@ -14,6 +14,12 @@
 
 use std::cell::RefCell;
 use std::fmt;
+#[cfg(target_arch = "x86_64")]
+use std::sync::OnceLock;
+
+#[cfg(target_arch = "x86_64")]
+#[path = "bcpack/bc7_fast.rs"]
+mod bc7_fast;
 
 /// Raw binary tables shipped with Victory, exposed for GPU BCPack consumers.
 pub const BUILTIN_TABLES: &[u8] = include_bytes!("bcpack-tables.bin");
@@ -118,6 +124,8 @@ pub struct Tables {
     bc5: Vec<Plain>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
+    #[cfg(target_arch = "x86_64")]
+    packed_bc7: OnceLock<(Vec<bc7_fast::Control>, Vec<bc7_fast::History>)>,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -290,6 +298,8 @@ impl Tables {
             bc5,
             bc6,
             bc7,
+            #[cfg(target_arch = "x86_64")]
+            packed_bc7: OnceLock::new(),
         })
     }
 }
@@ -361,6 +371,10 @@ pub fn decode_with_scratch(
     let records = records_buf.chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
     let t = tables;
+    #[cfg(target_arch = "x86_64")]
+    if bc == 7 && fast_bc7_enabled() {
+        return bc7_packed(records, out, t);
+    }
     match bc {
         1 => plain::<false, 6, 16>(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
         3 => plain::<true, 8, 32>(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
@@ -369,6 +383,39 @@ pub fn decode_with_scratch(
         6 => bc6(records, out, &t.bc6),
         _ => bc7(records, out, t),
     }
+}
+
+/// Whether the BMI2 packed BC7 path may run: BMI2 hardware and `VICTORY_BCPACK_FAST_BC7=1`.
+#[cfg(target_arch = "x86_64")]
+fn fast_bc7_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("bmi2")
+            && std::env::var_os("VICTORY_BCPACK_FAST_BC7").is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn bc7_packed<'a>(
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    t: &Tables,
+) -> Result<(), Error> {
+    let (controls, dictionary) = t.packed_bc7.get_or_init(|| {
+        (
+            t.ctrl7.iter().copied().map(bc7_fast::Control::new).collect(),
+            t.bc7.iter().map(bc7_fast::History::from_dictionary).collect(),
+        )
+    });
+    let mut history = [bc7_fast::History::default(); HISTORY];
+    for (i, (record, block)) in records.zip(out).enumerate() {
+        let rec: &[u8; 32] = record
+            .try_into()
+            .map_err(|_| Error("invalid BC7 record length"))?;
+        // SAFETY: `fast_bc7_enabled()` verified CPU BMI2 support.
+        unsafe { bc7_fast::decode_block(i, rec, block, controls, dictionary, &mut history)? };
+    }
+    Ok(())
 }
 
 // Lanes.

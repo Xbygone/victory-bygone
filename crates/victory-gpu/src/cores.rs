@@ -2,9 +2,9 @@
 //! of cores. `cpu_sets` and `keep_on_fast_cores` are fxceless/victory-fork's
 //! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
 
-/// The system's processor sets of group 0: each one's id and its efficiency
-/// class (higher is faster).
-fn cpu_sets() -> Vec<(u32, u8)> {
+/// The system's processor sets of group 0: each one's id, efficiency class
+/// (higher is faster), and physical core index.
+fn cpu_sets_with_core() -> Vec<(u32, u8, u8)> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -24,11 +24,33 @@ fn cpu_sets() -> Vec<(u32, u8)> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass));
+            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex));
         }
         at += info.Size as usize;
     }
     sets
+}
+
+fn cpu_sets() -> Vec<(u32, u8)> {
+    cpu_sets_with_core().into_iter().map(|(id, eff, _)| (id, eff)).collect()
+}
+
+/// The sets of one physical core (both SMT siblings) for [`lane_core`], and
+/// all the others; `None` with fewer than six physical cores of the best class.
+fn one_core(sets: &[(u32, u8, u8)]) -> Option<(Vec<u32>, Vec<u32>)> {
+    let best = sets.iter().map(|c| c.1).max()?;
+    let mut cores: Vec<u8> = sets.iter().filter(|c| c.1 == best).map(|c| c.2).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    let core = *cores.last().filter(|_| cores.len() >= 6)?;
+    let of = |own: bool| sets.iter().filter(|c| (c.2 == core) == own).map(|c| c.0).collect();
+    Some((of(true), of(false)))
+}
+
+/// Whether `victory-submit` gets a dedicated physical core (`VICTORY_LANE_CORE=1`).
+fn lane_core() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LANE_CORE").is_some_and(|v| v == "1"))
 }
 
 /// The sets of the fastest class, if there are slower ones too.
@@ -144,15 +166,38 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
 }
 
 fn ask(what: &str, from: u32) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets,
+    };
     if stage() < from {
         return;
     }
-    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
-    let (fast, of) = FAST.get_or_init(|| {
-        let sets = cpu_sets();
-        (fast_of(&sets), sets.len())
+    static LANE_SETS: std::sync::OnceLock<(Option<(Vec<u32>, Vec<u32>)>, Vec<u32>, usize)> =
+        std::sync::OnceLock::new();
+    let (one, fast, of) = LANE_SETS.get_or_init(|| {
+        let all = cpu_sets_with_core();
+        let simple: Vec<(u32, u8)> = all.iter().map(|&(id, eff, _)| (id, eff)).collect();
+        let one = one_core(&all).filter(|_| lane_core());
+        if let Some((_, ref others)) = one {
+            // SAFETY: our own process and system-provided CPU set IDs.
+            unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), others.as_ptr(), others.len() as u32) };
+            tracing::info!(
+                dedicated = one.as_ref().map_or(0, |o| o.0.len()),
+                others = others.len(),
+                "dedicated physical core reserved for victory-submit (VICTORY_LANE_CORE=1)"
+            );
+        }
+        (one, fast_of(&simple), all.len())
     });
+    if let Some((own, others)) = one {
+        let target = if what == "victory-submit" { own } else { others };
+        // SAFETY: our own thread and system-provided CPU set IDs.
+        let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), target.as_ptr(), target.len() as u32) };
+        if ok == 0 {
+            tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be placed on its lane core set");
+        }
+        return;
+    }
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() {
         return;
