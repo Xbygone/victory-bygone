@@ -1,4 +1,4 @@
-# VIctory-Bygone (`bygone-v21.1`) — FSR 4.1.2 1080p + Hardware DXR 1.1 + Async Audio (AMD RDNA 4 / 16 GB RAM)
+# VIctory-Bygone (`bygone-v21.2`) — FSR 4.1.2 + HDR10 + Hardware DXR 1.1 + Async Audio (AMD RDNA 4 / 16 GB RAM)
 
 [![CI](https://github.com/Xbygone/victory-bygone/actions/workflows/ci.yml/badge.svg)](https://github.com/Xbygone/victory-bygone/actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
@@ -20,15 +20,33 @@
 | **Executable Boots & Menus** | Working | Reaches title screen, navigates menus, loads playable 3D world |
 | **3D Gameplay & Camera Control** | Working | Full 3D indoor/outdoor rendering, character movement, camera look |
 | **Hardware Ray Tracing (DXR 1.1)** | Working | Native D3D12 `RayQuery` (`tier=11`), `missing_blas=0`, `normals_oom=0` |
-| **Upscaling (FSR 4.1.2 `1080p`)** | Working | `1280x720 -> 1920x1080` temporal dispatch (`provider="4.1.2"`), **0 FrameGen** |
+| **Upscaling & HDR10 (`FSR 4.1.2`)** | Working | Temporal FSR 4.1.2 (`1280x720 -> 1920x1080` or `1707x960 -> 2560x1440`, **0 FrameGen**) + Native HDR10 (`R10G10B10A2_UNORM` / `PQ G2084`) |
+| **Windowed / Fullscreen Toggle** | Working | Live UI-thread `Alt+Enter` / `F11` borderless ↔ windowed toggle with automatic DWM swapchain rebind |
 | **Audio (Opus + Convolution Reverb)** | Working | Async 4-thread Opus decode (`VICTORY_APU_ASYNC=1`) + 2-thread FFT reverb (`VICTORY_DSP_ASYNC=1`) |
-| **PC Keyboard & Mouse + Icons** | Working | Click-to-lock mouse look, Win32 union + read-counted tap latch, in-memory `VICTORY_REPLACE_STREAMS` |
+| **PC Keyboard & Mouse + Icons** | Working | Click-to-lock mouse look with UI-thread `WM_SETCURSOR` hiding & `ClipCursor`, Win32 union + read-counted tap latch, `PageUp`/`PageDown` menu tab shortcuts |
 | **Long-Session Stability (16 GB RAM)** | Working | 360 s (6 min) continuous run: `0 MB` VRAM leak (`398` rotated arenas reclaimed), `0` errors / `0` OOM |
-| **CI & Asset Policy** | Passing | `clippy --all-targets`, `clippy --all-features`, `cargo test --workspace --locked`, `xtask` policy |
+| **CI & Asset Policy** | Passing | Green GitHub Actions CI (`clippy --all-targets`, `--all-features`, `cargo test --workspace --locked`, `xtask` policy) + auto GitLab mirror |
 
 ---
 
-## What's New in `bygone-v21`
+## What's New in `bygone-v21.2`
+
+### 1. Live `Alt+Enter` / `F11` Window Toggle, DWM Swapchain Rebind & Native HDR10 (`lifecycle.rs`, `present.rs`, `host.rs`)
+- **UI-Thread Borderless ↔ Windowed Toggle:** Intercepts `Alt+Enter` and `F11` on the window's owning UI thread (preventing DXGI exclusive-fullscreen deadlocks) and cleanly toggles between `WS_POPUP` borderless fullscreen and centered `1280x720` `WS_OVERLAPPEDWINDOW`.
+- **Zero-Freeze DWM Rebind:** Signals the presenter on window-mode transitions to settle in-flight frames, call `ResizeBuffers` to rebind the swapchain to DWM, and suppress `DXGI_PRESENT_ALLOW_TEARING` while windowed (restoring tearing/VRR immediately on return to borderless fullscreen).
+- **Native HDR10 Preservation (`VICTORY_HDR=1`):** Presents in `DXGI_FORMAT_R10G10B10A2_UNORM` with `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`, maintaining identical brightness and color accuracy across fullscreen and windowed modes on Windows 11 HDR displays.
+
+### 2. UI-Thread Cursor Hiding, Clipping & Improved PC KB/M (`gameinput.rs`, `lifecycle.rs`)
+- **Proper Cursor Hiding:** Tracks mouse-look lock atomically and handles `WM_SETCURSOR` (`HTCLIENT`) directly on the window's UI thread (`SetCursor(null)`) paired with `ClipCursor` confinement and automatic unlock on `Esc`, `P`, `F2`, focus loss, or `Alt+Enter` to windowed mode.
+- **Menu & Tab Ergonomics:** Added `PageUp`/`PageDown` and `[`/`]` bumper shortcuts for menu tab switching alongside `Enter`/`Backspace`/`LMB`/`RMB` menu navigation and the Win32 `GetAsyncKeyState` + read-counted `PAD_READ_SEQ` tap latch.
+
+### 3. Multi-Threaded Copyback Merge & 100% Green CI (`watch.rs`, `gpu_bcpack.rs`, `ci.yml`)
+- Recommended profile enables `VICTORY_WIDE_MERGE=1` and `VICTORY_WIDE_SPIN=50` for parallel copyback merges and lower thread wakeup latency.
+- Serialized global `ask_once` unit tests in `watch.rs` and configured single-threaded WARP execution in CI so GitHub Actions and the GitLab mirror pass deterministically.
+
+---
+
+## Previous Highlights (`bygone-v21`)
 
 ### 1. Asynchronous Audio Offload (`apu.rs`, `dsp.rs`) — Eliminates Crackling / Popping
 - **Root Cause:** Opus decoding (`xapu.dll`) and partitioned FFT convolution reverb (`chad.dll`) previously executed synchronously on the title's audio mixer thread, starving the mixer and causing audible crackling/popping under heavy CPU load.
@@ -87,15 +105,16 @@ cargo build --release --locked -p victory
 ### 2. Optional: AMD FidelityFX SDK 2.4.0 Super Resolution DLLs
 Place official `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_upscaler_dx12.dll` (from AMD GPUOpen FidelityFX SDK 2.4.0) in a `fidelityfx\` folder next to `victory.exe` (outside git) and point `VICTORY_FIDELITYFX` to it.
 
-### 3. Recommended Series X `1080p` Launch Profile (16 GB RAM / 16 GB VRAM)
+### 3. Recommended Series X Launch Profile (16 GB RAM / 16 GB VRAM — AMD RDNA 4)
 ```bat
 set VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-bygone-dxr1080
-set VICTORY_OUTPUT=1920x1080
-set VICTORY_DISPLAY_MODE=1920x1080
+set VICTORY_OUTPUT=2560x1440
+set VICTORY_DISPLAY_MODE=2560x1440
 set VICTORY_UPSCALER=7
 set VICTORY_FFX_SCALE=0.667
 set VICTORY_FIDELITYFX=%~dp0fidelityfx
 set VICTORY_BORDERLESS=1
+set VICTORY_HDR=1
 set VICTORY_FRAME_INTERVAL_MS=0
 
 set VICTORY_NATIVE_RT=1
@@ -115,6 +134,10 @@ set VICTORY_SEND_SPARE_MB=64
 set VICTORY_TEXTURE_BUDGET_MB=6144
 set VICTORY_CARD_BUFFERS_MIN_KB=16
 set VICTORY_CARD_BUFFERS_MB=4096
+set VICTORY_RELAY=2
+set VICTORY_WIDE_BACK=1
+set VICTORY_WIDE_MERGE=1
+set VICTORY_WIDE_SPIN=50
 set VICTORY_THIN=1
 set VICTORY_THIN_ORDER=0
 set VICTORY_KBM=1
@@ -124,6 +147,14 @@ set VICTORY_LOG=warn
 
 victory.exe run "<path-to-your-title.exe>" --console series-x --execute
 ```
+*(For SDR-only monitors, omit `VICTORY_HDR=1`. For 1080p output, set `VICTORY_OUTPUT=1920x1080` and `VICTORY_DISPLAY_MODE=1920x1080`.)*
+
+### 4. Built-in Hotkeys
+- `F3` — Toggle live FPS / Frametime / RAM / VRAM / GPU telemetry HUD
+- `F4` — Toggle live runtime debug menu
+- `Alt+Enter` or `F11` — Toggle borderless fullscreen ↔ centered `1280x720` windowed
+- `F2` or `` ` `` — Toggle mouse-look cursor lock (`Esc` / `P` auto-unlock)
+- `PageUp` / `PageDown` or `[` / `]` — Previous / next menu tab (`LB` / `RB`)
 
 ---
 
