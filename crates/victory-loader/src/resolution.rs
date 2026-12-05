@@ -170,6 +170,29 @@ pub const POOL_CHECK: Site = Site {
 };
 
 /// What goes at [`POOL_CHECK`]: `jmp +1` in place of `jbe +1`.
+/// Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory pool sizes.
+pub const UI_POOL_X: Site = Site {
+    at: 0x0247_AD4A,
+    what: "UI memory pool size (Series X)",
+    bytes: &[0xB9, 0x00, 0x00, 0x00, 0x04], // mov ecx, 0x04000000 (64 MiB)
+};
+
+pub const UI_POOL_S: Site = Site {
+    at: 0x0247_AD45,
+    what: "UI memory pool size (Series S)",
+    bytes: &[0xB8, 0x00, 0x00, 0x20, 0x05], // mov eax, 0x05200000 (82 MiB)
+};
+
+/// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
+/// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`128x128` px/tile) UI targets.
+pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
+    let surface_64k = |sw: u32, sh: u32| -> u64 {
+        u64::from(sw.div_ceil(128)) * u64::from(sh.div_ceil(128)) * 65_536
+    };
+    let total = surface_64k(3840, 2160) * 2 + surface_64k(w, h) * 2;
+    total.next_multiple_of(2 << 20) as u32
+}
+
 pub fn pool_check_code() -> Vec<u8> {
     let mut c = POOL_CHECK.bytes[..8].to_vec();
     c[6] = 0xeb;
@@ -217,8 +240,10 @@ fn rel(to: usize, next: usize) -> [u8; 4] {
     ((to as i64 - next as i64) as i32).to_le_bytes()
 }
 
-/// What goes at [`OUTPUT`] for `width` x `height` (the same length).
-pub fn output_code(width: u32, height: u32) -> Vec<u8> {
+/// What goes at [`OUTPUT`] for `width` x `height`, optionally calling `legacy_ui_stub`
+/// (an RVA relative to `base`) to enable the legacy 4K UI layout (`+0x638=1, +0x63C=3840, +0x640=2160`)
+/// so HUD and settings menus never crop below 4K.
+pub fn output_code_with_ui_stub(width: u32, height: u32, legacy_ui_stub_rva: Option<isize>) -> Vec<u8> {
     let at = OUTPUT.at;
     let mut c = Vec::with_capacity(OUTPUT.bytes.len());
     c.push(0xb8); // mov eax, width
@@ -227,6 +252,11 @@ pub fn output_code(width: u32, height: u32) -> Vec<u8> {
     c.push(0xbf); // mov edi, height
     c.extend(height.to_le_bytes());
     c.extend([0x89, 0xbe, 0x08, 0x02, 0x00, 0x00]); // mov [rsi+208h], edi
+    if let Some(stub_rva) = legacy_ui_stub_rva {
+        let rel32 = (stub_rva as i64 - (at + c.len() + 5) as i64) as i32;
+        c.push(0xe8); // call legacy_ui_stub
+        c.extend(rel32.to_le_bytes());
+    }
     c.extend([0x8b, 0x2d]); // mov ebp, [screen height]
     c.extend(rel(SCREEN_HEIGHT, at + c.len() + 4));
     c.extend([0x89, 0xc1, 0x89, 0xfa]); // mov ecx, eax ; mov edx, edi
@@ -239,6 +269,33 @@ pub fn output_code(width: u32, height: u32) -> Vec<u8> {
     c.extend([0xeb, (end - (c.len() + 2)) as u8]); // jmp end
     c.resize(end, 0xcc);
     c
+}
+
+/// What goes at [`OUTPUT`] for `width` x `height` (the same length).
+pub fn output_code(width: u32, height: u32) -> Vec<u8> {
+    output_code_with_ui_stub(width, height, None)
+}
+
+/// Allocates a tiny 28-byte executable stub near `base + OUTPUT.at` that enables
+/// the legacy 4K UI layout (`+0x638=1`, `+0x63C=3840`, `+0x640=2160`) on `rsi`
+/// without clobbering any register or flag.
+#[cfg(windows)]
+unsafe fn alloc_legacy_ui_stub(base: usize) -> Option<isize> {
+    const STUB: [u8; 28] = [
+        0xC6, 0x86, 0x38, 0x06, 0x00, 0x00, 0x01, // mov byte ptr [rsi+0x638], 1
+        0xC7, 0x86, 0x3C, 0x06, 0x00, 0x00, 0x00, 0x0F, 0x00, 0x00, // mov dword ptr [rsi+0x63C], 3840
+        0xC7, 0x86, 0x40, 0x06, 0x00, 0x00, 0x70, 0x08, 0x00, 0x00, // mov dword ptr [rsi+0x640], 2160
+        0xC3, // ret
+    ];
+    let place = crate::console_insn::near(base + OUTPUT.at)?;
+    let rva = place as isize - base as isize;
+    let rel = i64::from(rva as i32) - (OUTPUT.at as i64 + 27);
+    if !(-0x7FFF_0000..=0x7FFF_0000).contains(&rel) {
+        return None;
+    }
+    // SAFETY: `place` is a freshly allocated RWX stub page from `console_insn::near`.
+    unsafe { std::ptr::copy_nonoverlapping(STUB.as_ptr(), place as *mut u8, STUB.len()) };
+    Some(rva)
 }
 
 /// What goes at [`OWN_SCALE`] for `scale`.
@@ -336,8 +393,24 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 pub unsafe fn apply_asked(base: usize, size: usize) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
-        asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
+        let stub_rva = if (w, h) != (3840, 2160) {
+            // SAFETY: `base` is the mapped title image.
+            unsafe { alloc_legacy_ui_stub(base) }
+        } else {
+            None
+        };
+        asked.push((&OUTPUT, output_code_with_ui_stub(w, h, stub_rva), format!("{w}x{h}")));
         if (w, h) != (3840, 2160) {
+            let pool = ui_pool_bytes_for(w, h);
+            let pb = pool.to_le_bytes();
+            let mut x_code = vec![0xB9];
+            x_code.extend_from_slice(&pb);
+            asked.push((&UI_POOL_X, x_code, format!("{} MiB for {w}x{h}", pool >> 20)));
+            if (w, h) != (1920, 1080) {
+                let mut s_code = vec![0xB8];
+                s_code.extend_from_slice(&pb);
+                asked.push((&UI_POOL_S, s_code, format!("{} MiB for {w}x{h}", pool >> 20)));
+            }
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
         }
     }
@@ -481,5 +554,17 @@ mod tests {
         }
         let over = ffx_scale_code(1.5);
         assert_eq!(over[0x64..0x68], 1.0f32.to_le_bytes());
+    }
+
+    #[test]
+    fn ui_pool_matches_known_console_and_custom_sizes() {
+        assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000);
+        assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000);
+        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000);
+        assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000);
+        assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000);
+        let c = output_code_with_ui_stub(1920, 1080, Some(0x0100_0000));
+        assert_eq!(c.len(), OUTPUT.bytes.len());
+        assert_eq!(c[22], 0xe8);
     }
 }
